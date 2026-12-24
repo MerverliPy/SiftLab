@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Job {{ job.id }} — SiftLab{% endblock %}
+{% block content %}
+<div class="bg-panel border border-line rounded-lg p-5 mb-5"
+     {% if job.status in ['queued', 'running'] %}hx-get="/jobs/{{ job.id }}" hx-trigger="every 2s" hx-select="main" hx-target="main" hx-swap="outerHTML"{% endif %}>
+  <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+    <div>
+      <div class="flex items-center gap-2 mb-1">
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold
+          {% if job.status == 'completed' %}bg-emerald-950 text-emerald-300 border border-emerald-700/50
+          {% elif job.status == 'blocked' %}bg-amber-950 text-amber-300 border border-amber-700/50
+          {% elif job.status == 'failed' %}bg-rose-950 text-rose-300 border border-rose-700/50
+          {% else %}bg-sky-950 text-sky-300 border border-sky-700/50{% endif %}">{{ job.status }}</span>
+        <span class="text-xs uppercase px-2 py-0.5 rounded bg-card border border-line">{{ job.tier_used or job.mode }}</span>
+        <span class="text-xs font-mono text-slate-400">{{ job.id }}</span>
+      </div>
+      <div class="font-mono text-sm text-white break-all">{{ job.url }}</div>
+      {% if job.error_summary %}
+        <div class="text-xs text-amber-300 mt-1">{{ job.error_summary }}</div>
+      {% endif %}
+    </div>
+    <div class="flex items-center gap-2">
+      <a href="/lab?job_id={{ job.id }}" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Open in Selector Lab</a>
+      <a href="/api/v1/jobs/{{ job.id }}/artifacts/markdown" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Markdown</a>
+      <a href="/api/v1/jobs/{{ job.id }}/artifacts/json" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">JSON</a>
+      <a href="/api/v1/jobs/{{ job.id }}/artifacts/csv" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">CSV</a>
+      <a href="/api/v1/jobs/{{ job.id }}/artifacts/html" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">HTML</a>
+    </div>
+  </div>
+
+  <h2 class="text-xs uppercase tracking-wider text-slate-400 mt-5 mb-2">Escalation Trace</h2>
+  <div class="space-y-2">
+    {% for a in attempts %}
+    <div class="flex flex-wrap items-center gap-3 text-xs bg-canvas border border-line rounded-md px-3 py-2 font-mono">
+      <span class="text-slate-400">#{{ a.attempt_num }}</span>
+      <span class="uppercase text-accent">{{ a.tier }}</span>
+      <span>HTTP {{ a.status_code or "—" }}</span>
+      <span class="text-slate-400">{{ a.duration_ms }} ms</span>
+      <span class="text-slate-400">{{ a.bytes }} B</span>
+      <span class="text-slate-200">{{ a.outcome }}</span>
+      {% if a.escalation_reason %}<span class="text-amber-300">→ {{ a.escalation_reason }}</span>{% endif %}
+    </div>
+    {% else %}
+    <div class="text-xs text-slate-400">Waiting for worker dispatch...</div>
+    {% endfor %}
+  </div>
+</div>
+
+{% if fields %}
+<div class="bg-panel border border-line rounded-lg p-5 mb-5">
+  <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-3">Extracted Fields</h2>
+  <table class="w-full text-sm">
+    <thead class="text-xs text-slate-400 border-b border-line">
+      <tr>
+        <th class="text-left py-2">Field</th>
+        <th class="text-left py-2">Value</th>
+        <th class="text-left py-2">Match</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-line">
+      {% for name, info in fields.items() %}
+      <tr>
+        <td class="py-2 font-mono text-xs text-accent">{{ name }}</td>
+        <td class="py-2 text-xs text-white">{{ info.value or "—" }}</td>
+        <td class="py-2">
+          <span class="px-2 py-0.5 rounded-full text-xs
+            {% if info.match_mode == 'direct' %}bg-emerald-950 text-emerald-300
+            {% elif info.match_mode == 'adaptive_relocated' %}bg-amber-950 text-amber-300
+            {% else %}bg-rose-950 text-rose-300{% endif %}">
+            {{ info.match_mode }}{% if info.match_mode == 'adaptive_relocated' %} ({{ info.similarity }}){% endif %}
+          </span>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+
+<div class="grid md:grid-cols-2 gap-4">
+  <div class="bg-panel border border-line rounded-lg p-4">
+    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-2">Clean Markdown</h2>
+    <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ markdown or "No Markdown captured yet." }}</pre>
+  </div>
+  <div class="bg-panel border border-line rounded-lg p-4">
+    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-2">JSON Export</h2>
+    <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or "No JSON captured yet." }}</pre>
+  </div>
+</div>
+{% endblock %}

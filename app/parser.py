@@ -1,0 +1,246 @@
+"""Adaptive selector extraction and clean Markdown/JSON/CSV export builders."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup
+from markdownify import markdownify as md_convert
+
+try:  # Use Scrapling's adaptive engine when installed (Docker / full install)
+    from scrapling import Adaptor as _ScraplingAdaptor  # type: ignore
+except Exception:  # pragma: no cover
+    _ScraplingAdaptor = None
+
+
+def _fingerprint_element(el: Any) -> dict[str, Any]:
+    parent = el.parent if el.parent and getattr(el.parent, "name", None) else None
+    attrs = {}
+    for k, v in (getattr(el, "attrs", {}) or {}).items():
+        if k == "class":
+            attrs[k] = sorted(v) if isinstance(v, list) else [str(v)]
+        else:
+            attrs[k] = str(v)
+    return {
+        "tag": el.name,
+        "text": el.get_text(" ", strip=True),
+        "attrs": attrs,
+        "parent_tag": parent.name if parent else None,
+        "parent_classes": sorted(parent.get("class", [])) if parent else [],
+    }
+
+
+def _similarity_score(fp: dict[str, Any], candidate: Any) -> float:
+    score = 0.0
+    max_score = 0.0
+
+    # Tag match
+    max_score += 0.25
+    if candidate.name == fp.get("tag"):
+        score += 0.25
+
+    # Exact id / aria-label / data-testid attributes
+    fp_attrs = fp.get("attrs", {})
+    cand_attrs = getattr(candidate, "attrs", {}) or {}
+    for key, weight in (("id", 0.30), ("data-testid", 0.20), ("aria-label", 0.15)):
+        if key in fp_attrs:
+            max_score += weight
+            if str(cand_attrs.get(key, "")) == str(fp_attrs[key]):
+                score += weight
+
+    # Text overlap
+    fp_text = fp.get("text", "").strip().lower()
+    cand_text = candidate.get_text(" ", strip=True).lower()
+    if fp_text:
+        max_score += 0.20
+        if cand_text == fp_text:
+            score += 0.20
+        elif fp_text in cand_text or cand_text in fp_text:
+            score += 0.12
+
+    # Parent tag & class match
+    parent = candidate.parent if candidate.parent and getattr(candidate.parent, "name", None) else None
+    if fp.get("parent_tag"):
+        max_score += 0.10
+        if parent and parent.name == fp["parent_tag"]:
+            score += 0.05
+            fp_pc = set(fp.get("parent_classes", []))
+            cand_pc = set(parent.get("class", []))
+            if fp_pc and fp_pc & cand_pc:
+                score += 0.05
+
+    return round(score / max_score, 3) if max_score else 0.0
+
+
+def _load_fingerprints(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_fingerprints(path: Path, data: dict[str, dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> Any | None:
+    sel_type = (sel_type or "css").lower()
+    if sel_type == "css":
+        return soup.select_one(selector)
+    if sel_type == "text":
+        needle = selector.lower()
+        for el in soup.find_all(True):
+            if el.children and needle in el.get_text(" ", strip=True).lower():
+                if not any(
+                    needle in child.get_text(" ", strip=True).lower()
+                    for child in el.find_all(True, recursive=False)
+                ):
+                    return el
+        return None
+    if sel_type == "xpath":
+        # Lightweight lxml XPath support
+        from lxml import html as lxml_html
+
+        tree = lxml_html.fromstring(str(soup))
+        matches = tree.xpath(selector)
+        if not matches:
+            return None
+        first = matches[0]
+        if isinstance(first, str):
+            wrapper = BeautifulSoup(f"<span>{first}</span>", "lxml")
+            return wrapper.find("span")
+        txt = first.text_content().strip()
+        wrapper = BeautifulSoup(f"<span>{txt}</span>", "lxml")
+        return wrapper.find("span")
+    return None
+
+
+def extract_fields(
+    html: str,
+    selectors: list[dict[str, Any]],
+    profile_key: str = "default",
+    adaptive_dir: Path | None = None,
+    auto_save: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Extract single-record named fields with direct or adaptive relocation tracking."""
+    soup = BeautifulSoup(html, "lxml")
+    fp_path = (Path(adaptive_dir) / f"{profile_key}.json") if adaptive_dir else None
+    fingerprints = _load_fingerprints(fp_path) if fp_path else {}
+    fp_changed = False
+    results: dict[str, dict[str, Any]] = {}
+
+    for spec in selectors:
+        name = spec["name"]
+        selector = spec["selector"]
+        sel_type = spec.get("type", "css")
+        adaptive = bool(spec.get("adaptive", True))
+
+        matched = _select_direct(soup, selector, sel_type)
+        if matched is not None:
+            value = matched.get_text(" ", strip=True)
+            results[name] = {
+                "value": value,
+                "match_mode": "direct",
+                "similarity": 1.0,
+            }
+            if adaptive and auto_save and fp_path is not None:
+                fingerprints[name] = _fingerprint_element(matched)
+                fp_changed = True
+            continue
+
+        # Attempt adaptive relocation from saved fingerprint
+        if adaptive and name in fingerprints:
+            fp = fingerprints[name]
+            best_el = None
+            best_score = 0.0
+            for candidate in soup.find_all(fp.get("tag", True)):
+                score = _similarity_score(fp, candidate)
+                if score > best_score:
+                    best_score = score
+                    best_el = candidate
+            if best_el is not None and best_score >= 0.55:
+                results[name] = {
+                    "value": best_el.get_text(" ", strip=True),
+                    "match_mode": "adaptive_relocated",
+                    "similarity": best_score,
+                }
+                continue
+
+        results[name] = {
+            "value": None,
+            "match_mode": "missing",
+            "similarity": 0.0,
+        }
+
+    if fp_changed and fp_path is not None:
+        _save_fingerprints(fp_path, fingerprints)
+    return results
+
+
+def html_to_markdown(html: str) -> str:
+    """Convert HTML to clean LLM-ready Markdown, stripping scripts/styles/nav boilerplate."""
+    soup = BeautifulSoup(html, "lxml")
+    for tag in soup.find_all(["script", "style", "noscript", "svg", "nav", "footer"]):
+        tag.decompose()
+    root = soup.find("main") or soup.find("article") or soup.body or soup
+    raw_md = md_convert(str(root), heading_style="ATX", strip=["img"])
+    lines = [line.rstrip() for line in raw_md.splitlines()]
+    compact: list[str] = []
+    blank = False
+    for line in lines:
+        if not line:
+            if not blank:
+                compact.append("")
+                blank = True
+        else:
+            compact.append(line)
+            blank = False
+    return "\n".join(compact).strip()
+
+
+def render_csv(
+    job_id: str,
+    url: str,
+    tier_used: str | None,
+    fields: dict[str, dict[str, Any]],
+) -> str:
+    buf = io.StringIO()
+    field_names = list(fields.keys())
+    writer = csv.writer(buf)
+    writer.writerow(["job_id", "url", "tier_used", *field_names])
+    writer.writerow([job_id, url, tier_used or "", *[fields[k].get("value") or "" for k in field_names]])
+    return buf.getvalue()
+
+
+def render_json(
+    job_id: str,
+    url: str,
+    final_url: str,
+    status: str,
+    tier_used: str | None,
+    http_status: int | None,
+    duration_ms: int,
+    escalation_trace: list[dict[str, Any]],
+    fields: dict[str, dict[str, Any]],
+) -> str:
+    payload = {
+        "job_id": job_id,
+        "url": url,
+        "final_url": final_url,
+        "status": status,
+        "tier_used": tier_used,
+        "http_status": http_status,
+        "duration_ms": duration_ms,
+        "escalation_trace": escalation_trace,
+        "fields": fields,
+        "markdown_path": f"/api/v1/jobs/{job_id}/artifacts/markdown",
+        "html_path": f"/api/v1/jobs/{job_id}/artifacts/html",
+    }
+    return json.dumps(payload, indent=2)

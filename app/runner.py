@@ -1,0 +1,384 @@
+"""Background asyncio dispatcher with bounded ProcessPoolExecutor and Smart Escalation."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from concurrent.futures import ProcessPoolExecutor
+from typing import Any
+
+import httpx
+
+from app.artifacts import FileArtifactStore
+from app.browser_client import BrowserWorkerBusyError, BrowserWorkerUnavailableError
+from app.config import Settings
+from app.escalation import classify_fetch_outcome
+from app.interfaces import BrowserClient
+from app.parser import extract_fields, html_to_markdown, render_csv, render_json
+from app.ssrf_proxy import SSRFBlockedError, validate_and_pin_host
+from app.store import SqliteJobStore
+
+
+def _parse_and_export_sync(
+    job_id: str,
+    url: str,
+    final_url: str,
+    status: str,
+    tier_used: str | None,
+    http_status: int | None,
+    duration_ms: int,
+    html: str,
+    escalation_trace: list[dict[str, Any]],
+    selectors: list[dict[str, Any]],
+    profile_key: str,
+    adaptive_dir_str: str,
+) -> dict[str, Any]:
+    """CPU-bound parsing/matching/Markdown work executed in ProcessPoolExecutor."""
+    from pathlib import Path
+
+    fields = (
+        extract_fields(
+            html=html,
+            selectors=selectors,
+            profile_key=profile_key,
+            adaptive_dir=Path(adaptive_dir_str),
+            auto_save=True,
+        )
+        if selectors
+        else {}
+    )
+    markdown = html_to_markdown(html)
+    json_text = render_json(
+        job_id=job_id,
+        url=url,
+        final_url=final_url,
+        status=status,
+        tier_used=tier_used,
+        http_status=http_status,
+        duration_ms=duration_ms,
+        escalation_trace=escalation_trace,
+        fields=fields,
+    )
+    csv_text = render_csv(job_id=job_id, url=url, tier_used=tier_used, fields=fields)
+    return {
+        "fields": fields,
+        "markdown": markdown,
+        "json_text": json_text,
+        "csv_text": csv_text,
+    }
+
+
+async def _fetch_tier1_http(url: str, proxy_url: str | None, allow_private: bool, timeout_s: float) -> dict[str, Any]:
+    """Tier 1 fast HTTP/TLS fetch routed through SSRF egress proxy."""
+    t0 = time.monotonic()
+    validate_and_pin_host(url, allow_private=allow_private)
+
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            follow_redirects=True,
+            max_redirects=5,
+            timeout=timeout_s,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        ) as client:
+            resp = await client.get(url)
+            return {
+                "ok": True,
+                "status_code": resp.status_code,
+                "final_url": str(resp.url),
+                "html": resp.text,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status_code": None,
+            "final_url": url,
+            "html": "",
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "error": str(exc),
+        }
+
+
+class JobRunner:
+    def __init__(
+        self,
+        settings: Settings,
+        store: SqliteJobStore,
+        artifacts: FileArtifactStore,
+        browser_client: BrowserClient,
+        proxy_url: str | None = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.artifacts = artifacts
+        self.browser_client = browser_client
+        self.proxy_url = proxy_url
+        self.worker_id = f"app-{uuid.uuid4().hex[:8]}"
+        self._stop_event = asyncio.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self._http_sem = asyncio.Semaphore(settings.http_concurrency)
+        self._browser_sem = asyncio.Semaphore(settings.browser_concurrency)
+        self._pool: ProcessPoolExecutor | None = None
+        self._last_sweep = 0.0
+
+    async def start(self) -> None:
+        self.store.reclaim_expired_leases()
+        self._pool = ProcessPoolExecutor(max_workers=self.settings.process_pool_workers)
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        for t in list(self._active_tasks):
+            t.cancel()
+        if self._active_tasks:
+            await asyncio.gather(*self._active_tasks, return_exceptions=True)
+        if self._pool:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    async def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.store.reclaim_expired_leases()
+                now = time.monotonic()
+                if now - self._last_sweep > 86400:
+                    self.artifacts.sweep_expired(self.settings.artifact_retention_days)
+                    self._last_sweep = now
+
+                job = self.store.claim_next_job(
+                    self.worker_id, lease_seconds=self.settings.lease_duration_s
+                )
+                if job is not None:
+                    task = asyncio.create_task(self._execute_job(job))
+                    self._active_tasks.add(task)
+                    task.add_done_callback(self._active_tasks.discard)
+                else:
+                    await asyncio.sleep(self.settings.poll_interval_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(self.settings.poll_interval_s)
+
+    def _is_cancelled(self, job_id: str) -> bool:
+        job = self.store.get_job(job_id)
+        return bool(job and job.get("cancel_requested"))
+
+    async def _execute_job(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        url = job["url"]
+        mode = job["mode"]
+        wait_for = job.get("wait_for_selector")
+        profile = self.store.get_profile(job["profile_id"]) if job.get("profile_id") else None
+        selectors = profile["selectors"] if profile else []
+        profile_key = profile["id"] if profile else f"job_{job_id}"
+
+        tiers = ["http"] if mode == "auto" else [mode]
+        trace: list[dict[str, Any]] = []
+        total_ms = 0
+        final_html = ""
+        final_url = url
+        final_status_code: int | None = None
+        final_tier: str | None = None
+        final_state = "failed"
+        error_summary: str | None = None
+
+        attempt_num = 0
+        idx = 0
+        while idx < len(tiers):
+            if self._is_cancelled(job_id):
+                await self.browser_client.cancel(job_id)
+                self.store.finish_job(job_id, status="cancelled", error_summary="Cancelled by user")
+                return
+
+            tier = tiers[idx]
+            idx += 1
+            attempt_num += 1
+            final_tier = tier
+
+            try:
+                if tier == "http":
+                    async with self._http_sem:
+                        res = await _fetch_tier1_http(
+                            url,
+                            proxy_url=self.proxy_url,
+                            allow_private=self.settings.allow_private_networks,
+                            timeout_s=min(25.0, self.settings.worker_hard_deadline_s),
+                        )
+                else:
+                    validate_and_pin_host(url, allow_private=self.settings.allow_private_networks)
+                    async with self._browser_sem:
+                        res = await self.browser_client.fetch(
+                            job_id=job_id,
+                            url=url,
+                            tier=tier,
+                            wait_for_selector=wait_for,
+                            deadline_ms=int(self.settings.worker_hard_deadline_s * 1000),
+                        )
+            except SSRFBlockedError as exc:
+                self.store.record_attempt(
+                    job_id,
+                    {
+                        "attempt_num": attempt_num,
+                        "tier": tier,
+                        "status_code": 403,
+                        "duration_ms": 0,
+                        "bytes": 0,
+                        "escalation_reason": "ssrf_blocked",
+                        "outcome": "blocked",
+                    },
+                )
+                self.store.finish_job(
+                    job_id,
+                    status="blocked",
+                    tier_used=tier,
+                    http_status=403,
+                    error_summary=str(exc),
+                )
+                return
+            except BrowserWorkerBusyError as exc:
+                self.store.requeue_job(job_id, delay_seconds=exc.retry_after_s, error_summary=str(exc))
+                return
+            except BrowserWorkerUnavailableError as exc:
+                error_summary = f"browser-worker unavailable: {exc}"
+                self.store.record_attempt(
+                    job_id,
+                    {
+                        "attempt_num": attempt_num,
+                        "tier": tier,
+                        "status_code": None,
+                        "duration_ms": 0,
+                        "bytes": 0,
+                        "escalation_reason": "browser_worker_unavailable",
+                        "outcome": "failed",
+                    },
+                )
+                final_state = "failed"
+                break
+
+            dur = int(res.get("duration_ms") or 0)
+            total_ms += dur
+            html = res.get("html") or ""
+            status_code = res.get("status_code")
+            final_url = res.get("final_url") or url
+            final_status_code = status_code
+            final_html = html
+
+            if not res.get("ok"):
+                entry = {
+                    "attempt_num": attempt_num,
+                    "tier": tier,
+                    "status_code": status_code,
+                    "duration_ms": dur,
+                    "bytes": len(html.encode("utf-8")),
+                    "escalation_reason": res.get("error") or "fetch_error",
+                    "outcome": "failed",
+                }
+                trace.append(entry)
+                self.store.record_attempt(job_id, entry)
+                error_summary = res.get("error") or "fetch_error"
+                if mode == "auto" and tier == "http":
+                    tiers.append("dynamic")
+                    continue
+                final_state = "failed"
+                break
+
+            decision = classify_fetch_outcome(
+                current_tier=tier,
+                status_code=status_code,
+                html=html,
+                missing_required_selector=False,
+            )
+            entry = {
+                "attempt_num": attempt_num,
+                "tier": tier,
+                "status_code": status_code,
+                "duration_ms": dur,
+                "bytes": len(html.encode("utf-8")),
+                "escalation_reason": decision.reason,
+                "outcome": decision.outcome,
+            }
+            trace.append(entry)
+            self.store.record_attempt(job_id, entry)
+
+            if decision.next_tier and mode == "auto" and decision.next_tier not in tiers:
+                tiers.append(decision.next_tier)
+                continue
+
+            if decision.outcome == "succeeded":
+                final_state = "completed"
+                error_summary = None
+            elif decision.outcome == "blocked":
+                final_state = "blocked"
+                error_summary = decision.reason
+            else:
+                final_state = "failed"
+                error_summary = decision.reason
+            break
+
+        # Offload CPU-bound parsing & Markdown generation to bounded ProcessPoolExecutor
+        if final_html:
+            self.artifacts.save_text(job_id, "raw.html", final_html)
+            loop = asyncio.get_running_loop()
+            if self._pool is not None:
+                parsed = await loop.run_in_executor(
+                    self._pool,
+                    _parse_and_export_sync,
+                    job_id,
+                    url,
+                    final_url,
+                    final_state,
+                    final_tier,
+                    final_status_code,
+                    total_ms,
+                    final_html,
+                    trace,
+                    selectors,
+                    profile_key,
+                    str(self.settings.adaptive_dir),
+                )
+            else:
+                parsed = _parse_and_export_sync(
+                    job_id,
+                    url,
+                    final_url,
+                    final_state,
+                    final_tier,
+                    final_status_code,
+                    total_ms,
+                    final_html,
+                    trace,
+                    selectors,
+                    profile_key,
+                    str(self.settings.adaptive_dir),
+                )
+            self.artifacts.save_text(job_id, "content.md", parsed["markdown"])
+            self.artifacts.save_text(job_id, "result.json", parsed["json_text"])
+            self.artifacts.save_text(job_id, "result.csv", parsed["csv_text"])
+            if parsed["fields"]:
+                self.store.save_extraction_results(job_id, profile["id"] if profile else None, parsed["fields"])
+
+        self.store.finish_job(
+            job_id,
+            status=final_state,
+            tier_used=final_tier,
+            http_status=final_status_code,
+            duration_ms=total_ms,
+            error_summary=error_summary,
+        )

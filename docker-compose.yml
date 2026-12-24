@@ -1,0 +1,59 @@
+services:
+  siftlab-app:
+    build:
+      context: .
+      dockerfile: app/Dockerfile
+    image: ghcr.io/merverlipy/siftlab-app:${SIFTLAB_VERSION:-latest}
+    container_name: siftlab-app
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - SIFTLAB_DATA_DIR=/data
+      - BROWSER_WORKER_URL=http://browser-worker:8001
+    volumes:
+      - siftlab-data:/data
+    ports:
+      - "${SIFTLAB_BIND_ADDR:-127.0.0.1}:${SIFTLAB_PORT:-8000}:8000"
+    mem_limit: 1g
+    networks:
+      - siftlab-edge
+      - siftlab-internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - browser-worker
+
+  browser-worker:
+    build:
+      context: .
+      dockerfile: browser_worker/Dockerfile
+    image: ghcr.io/merverlipy/siftlab-browser:${SIFTLAB_VERSION:-latest}
+    container_name: siftlab-browser
+    restart: unless-stopped
+    init: true
+    environment:
+      - INTERNAL_WORKER_TOKEN=${INTERNAL_WORKER_TOKEN}
+      - BROWSER_CONCURRENCY=${BROWSER_CONCURRENCY:-2}
+    # Zero /data mount, zero host ports, isolated internal network only
+    mem_limit: ${BROWSER_MEM_LIMIT:-4g}
+    shm_size: ${BROWSER_SHM_SIZE:-1g}
+    networks:
+      - siftlab-internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-H", "X-Worker-Token: ${INTERNAL_WORKER_TOKEN}", "http://127.0.0.1:8001/internal/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  siftlab-data:
+
+networks:
+  siftlab-edge:
+    driver: bridge
+  siftlab-internal:
+    driver: bridge
+    internal: true

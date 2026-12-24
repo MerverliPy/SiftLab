@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Profiles — SiftLab{% endblock %}
+{% block content %}
+<div class="flex items-center justify-between mb-4">
+  <div>
+    <h1 class="text-lg font-semibold text-white">Extraction Profiles</h1>
+    <p class="text-xs text-slate-400">Single-record flat profiles in v0.1.0. Repeating list containers (<code>item_selector</code>) arrive in v0.2.0.</p>
+  </div>
+  <a href="/lab" class="px-3 py-1.5 rounded-md bg-accent text-slate-950 text-xs font-semibold">New in Selector Lab</a>
+</div>
+
+<div class="bg-panel border border-line rounded-lg overflow-hidden">
+  <table class="w-full text-sm">
+    <thead class="bg-card text-xs uppercase text-slate-300">
+      <tr>
+        <th class="text-left px-4 py-2.5">Name</th>
+        <th class="text-left px-4 py-2.5">Target URL Hint</th>
+        <th class="text-left px-4 py-2.5">Fields</th>
+        <th class="text-left px-4 py-2.5">Updated</th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-line">
+      {% for p in profiles %}
+      <tr>
+        <td class="px-4 py-2.5 font-medium text-white">{{ p.name }}</td>
+        <td class="px-4 py-2.5 font-mono text-xs text-slate-400">{{ p.target_url_pattern or "—" }}</td>
+        <td class="px-4 py-2.5 text-xs text-slate-300">{{ p.selectors|length }}</td>
+        <td class="px-4 py-2.5 text-xs font-mono text-slate-400">{{ p.updated_at[:19] }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Selector Lab — SiftLab{% endblock %}
+{% block content %}
+<div class="bg-panel border border-line rounded-lg p-5 mb-5">
+  <h1 class="text-lg font-semibold text-white mb-1">Adaptive Selector Lab</h1>
+  <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (single-record flat fields in v0.1.0). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
+
+  <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
+    <label class="text-xs text-slate-300">Snapshot Job:</label>
+    <select name="job_id" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
+      {% for j in jobs %}
+      <option value="{{ j.id }}" {% if selected_job and selected_job.id == j.id %}selected{% endif %}>
+        {{ j.id }} — {{ j.url }} ({{ j.status }})
+      </option>
+      {% endfor %}
+    </select>
+  </form>
+
+  {% if selected_job %}
+  <div class="grid md:grid-cols-2 gap-5">
+    <div class="space-y-3">
+      <div class="text-xs uppercase tracking-wider text-slate-400">Selectors JSON</div>
+      <textarea id="lab-selectors" rows="10" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
+  {"name": "title", "selector": "h1", "type": "css", "adaptive": true, "required": true}
+]</textarea>
+      <div class="flex gap-2">
+        <button onclick="runLabTest()" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">
+          Test on Snapshot
+        </button>
+        <input id="profile-name" placeholder="profile-name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+        <button onclick="saveProfile()" class="px-4 py-2 rounded-md bg-card border border-line hover:border-accent text-xs text-white">
+          Save Profile
+        </button>
+      </div>
+    </div>
+    <div>
+      <div class="text-xs uppercase tracking-wider text-slate-400 mb-3">Live Extraction Preview</div>
+      <pre id="lab-output" class="p-3 rounded-md bg-canvas border border-line text-xs font-mono text-emerald-300 min-h-[220px] overflow-auto">Click "Test on Snapshot" to extract fields.</pre>
+    </div>
+  </div>
+  <script>
+    async function runLabTest() {
+      const out = document.getElementById('lab-output');
+      try {
+        const selectors = JSON.parse(document.getElementById('lab-selectors').value);
+        const res = await fetch('/api/v1/lab/test', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({job_id: '{{ selected_job.id }}', selectors, auto_save: true})
+        });
+        out.textContent = JSON.stringify(await res.json(), null, 2);
+      } catch (e) {
+        out.textContent = 'Error: ' + e;
+      }
+    }
+    async function saveProfile() {
+      const name = document.getElementById('profile-name').value.trim();
+      if (!name) return alert('Enter a profile name');
+      const selectors = JSON.parse(document.getElementById('lab-selectors').value);
+      const res = await fetch('/api/v1/profiles', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name, description: 'Created in Selector Lab', target_url_pattern: '{{ selected_job.url }}', selectors})
+      });
+      document.getElementById('lab-output').textContent = JSON.stringify(await res.json(), null, 2);
+    }
+  </script>
+  {% else %}
+  <div class="text-sm text-slate-400">Run a scrape on the Jobs page first to capture an HTML snapshot.</div>
+  {% endif %}
+</div>
+{% endblock %}

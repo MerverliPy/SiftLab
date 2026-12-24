@@ -2,6 +2,17 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.1.2] - 2026-12-24
+
+### Fixed
+- **SSRF IP Pinning:** Prefer IPv4 deterministically in `validate_and_pin_host` so containers without IPv6 egress never fail randomly due to hash/set ordering.
+
+## [0.1.1] - 2026-12-24
+
+### Fixed
+- **Browser Worker:** Fixed Playwright dynamic tier and installed Patchright Chromium plus `libatomic1` in `siftlab-browser`.
+- **SSRF Egress Proxy Wiring:** Added configurable `SSRF_PROXY_HOST` (`0.0.0.0` in `docker-compose.yml`) and wired `SSRF_EGRESS_PROXY=http://siftlab-app:8899` into `siftlab-browser`.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
@@ -18,4 +29,4 @@ All notable changes to **SiftLab** will be documented in this file and published
 
 ### Upgrade / Deploy Notes
 - Copy `.env.example` to `.env`, generate secrets with `openssl rand -hex 32`, and run `docker compose up -d`.
-- Phase B (`pve3` `VM 103` deployment) follows the `labflow-cluster` guardrails in `docs/architecture.md`.
+- Phase B (`pve3` `VM 104` deployment) follows the `labflow-cluster` guardrails in `docs/architecture.md`.

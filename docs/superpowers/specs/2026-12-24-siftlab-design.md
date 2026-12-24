@@ -152,7 +152,7 @@ Every successful job generates/serves:
 - **Raw HTML** (snapshot for debugging/re-parsing without re-fetching)
 
 ### 5.6 the homelab Deployment (`docker-host`)
-- **Dedicated VM (preferred over LXC for clean Docker + Chromium isolation):** e.g., `existing VM` (`siftlab`, `lab-label`), Ubuntu Server 24.04 LTS, **4 vCPU (`host`)**, **10 GB RAM**, **80 GB NVMe thin disk** (`virtio-scsi-single`, `discard=on`, `ssd=1`).
+- **Dedicated VM (preferred over LXC for clean Docker + Chromium isolation):** `siftlab VM` (`siftlab`, `lab-label`), Ubuntu Server 24.04 LTS, **4 vCPU (`host`)**, **10 GB RAM**, **80 GB NVMe thin disk** (`virtio-scsi-single`, `discard=on`, `ssd=1`). *(Originally planned as `existing VM`; moved to `104` because LXC `103` hosts `existing-lxc`.)*
 - **Networking:** Static `192.0.2.10/24` (gw `192.0.2.1`), Tailscale node with `lab-label` ACLs, **L2-blocked from `docker-host:22,8006`** matching `dev-host`.
 - **Ingress:** `tailscale serve` HTTPS at `https://siftlab.example.com/`, plus a service tile in `dev-host`'s Homepage dashboard (`Apps` tab).
 - **Host Safety:** `app` container capped at `1g`, `browser-worker` capped at `4g`–`6g`, leaving generous RAM headroom inside the VM and ~16 GiB untouched on `docker-host`.
@@ -160,7 +160,7 @@ Every successful job generates/serves:
 ### 5.7 Self-Hosting, Rollout Phases & GitHub Releases Strategy
 - **Rollout phases:**
   - **Phase A (Repo & Local Verification):** Build, test, and publish `MerverliPy/SiftLab` (public MIT repo), `docker-compose.yml`, `.env.example`, GitHub Actions CI/GHCR release pipeline (`ghcr.io/merverlipy/siftlab-app` and `ghcr.io/merverlipy/siftlab-browser`), and `v0.1.0` GitHub Release.
-  - **Phase B (the homelab Deployment):** Provision `existing VM` (`siftlab`, `192.0.2.10`, `lab-label`) on `docker-host`, apply L2 firewall blocks for `docker-host:22,8006`, enable `tailscale serve` HTTPS, deploy the GHCR Compose stack, and add a tile to `dev-host`'s Homepage dashboard.
+  - **Phase B (the homelab Deployment):** Provision `siftlab VM` (`siftlab`, `192.0.2.10`, `lab-label`) on `docker-host`, apply L2 firewall blocks for `docker-host:22,8006`, enable `tailscale serve` HTTPS, deploy the GHCR Compose stack, and add a tile to `dev-host`'s Homepage dashboard.
 - **Repo structure:** `MerverliPy/SiftLab` with MIT license, `README.md`, `CHANGELOG.md`, `docker-compose.yml`, `.env.example`, `docs/`, `app/`, and `browser-worker/`.
 - **Release discipline:** Every release (`v0.1.0`, `v0.2.0`, …) includes a `CHANGELOG.md` entry and detailed GitHub Release notes covering new features, breaking changes, upgrade commands, and verified test status.
 

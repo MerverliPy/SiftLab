@@ -21,7 +21,7 @@ flowchart TB
         TS["tailscale serve HTTPS<br/>https://siftlab.example.com/"]
     end
 
-    subgraph VM["Dedicated Host (docker-host existing VM or any Docker Host)"]
+    subgraph VM["Dedicated Host (docker-host siftlab VM or any Docker Host)"]
         subgraph NetPub["Docker bridge: siftlab-edge"]
             APP["siftlab-app (FastAPI + HTMX)<br/>mem_limit: 1g · port 8000"]
         end
@@ -50,13 +50,13 @@ SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host R
 
 | Node / Layer | Spec / Setting | Purpose |
 | :--- | :--- | :--- |
-| **`docker-host` Host** | ~26 GiB RAM avail · 1.75 TB NVMe `storage-pool` | Hosts `existing VM` with ~16 GiB RAM still untouched. |
-| **`existing VM` (`siftlab`)** | Ubuntu 24.04 LTS · 4 vCPU (`host`) · 10 GB RAM · 80 GB NVMe thin (`virtio-scsi-single`, `discard=on`, `ssd=1`) | Runs Docker Engine + `SiftLab` Compose stack. |
+| **`docker-host` Host** | ~20 GiB RAM avail (pre-VM) · 1.71 TiB NVMe `storage-pool` | Hosts `siftlab VM` with ~14 GiB RAM still available. |
+| **`siftlab VM` (`siftlab`)** | Ubuntu 24.04 LTS · 4 vCPU (`host`) · 10 GB RAM · 80 GB NVMe thin (`virtio-scsi-single`, `discard=on`, `ssd=1`) | Runs Docker Engine + `SiftLab` Compose stack. |
 | **LAN Backbone** | `192.0.2.10/24` (gw `192.0.2.1`) | Direct 1 GbE link; L2-blocked from `docker-host:22,8006` matching `dev-host`. |
 | **Tailscale Mesh** | `lab-label` · `https://siftlab.example.com/` | Tailnet-only HTTPS via `tailscale serve`. Zero public WAN ports. |
 | **`dev-host` Homepage** | Clickable HTTPS tile in `Apps` tab | Opens SiftLab in its own tab (no iframe / no `reverse proxy` needed). |
 
-> **Container RAM budget inside `existing VM`:** `siftlab-app` capped at `1g`, `siftlab-browser` capped at `4g` (configurable up to `6g` via `.env`), leaving ample headroom for OS page cache, Docker, and SQLite WAL checkpoints.
+> **Container RAM budget inside `siftlab VM`:** `siftlab-app` capped at `1g`, `siftlab-browser` capped at `4g` (configurable up to `6g` via `.env`), leaving ample headroom for OS page cache, Docker, and SQLite WAL checkpoints.
 
 ---
 
@@ -177,7 +177,7 @@ All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-inte
 > **Atomic artifacts:** All files under `/data/artifacts/<job_id>/` are written to a temp file and atomically moved into place via `os.replace` (never stored as SQLite BLOBs). Exports use short-lived read queries so `-wal` checkpoints are never pinned.
 
 ### 7.2 Outbound SSRF Defense-in-Depth (Connect-Time IP-Pinning Proxy)
-Because `existing VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, naive pre-flight URL checks fail against TTL=0 DNS rebinding and Chromium subresource/redirect bypasses. Outbound fetches enforce SSRF protection at **`connect()` time** (zero `NET_ADMIN` required, so rootless Docker & restricted VPS self-hosters keep working):
+Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, naive pre-flight URL checks fail against TTL=0 DNS rebinding and Chromium subresource/redirect bypasses. Outbound fetches enforce SSRF protection at **`connect()` time** (zero `NET_ADMIN` required, so rootless Docker & restricted VPS self-hosters keep working):
 1. Allowed schemes: `http` and `https` only (rejects `file://`, `ftp://`, `gopher://`, etc.).
 2. **In-path IP-pinning HTTP/CONNECT egress proxy:** Resolves hostname once, validates every resolved IP against the blocklist, and dials the validated IP directly—eliminating DNS rebinding TOCTOU:
    - Loopback (`127.0.0.0/8`, `::1`)

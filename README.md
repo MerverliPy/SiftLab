@@ -18,7 +18,7 @@ cp .env.example .env
 #   openssl rand -hex 32
 docker compose up -d
 ```
-Open `http://127.0.0.1:8000` (or front with `tailscale serve` HTTPS on LabFlow `VM 103`).
+Open `http://127.0.0.1:8000` (or front with `tailscale serve` HTTPS on LabFlow `VM 104`).
 
 ## Self-Hosted GitHub Actions Runner Evaluation
 For a **public** repository like `MerverliPy/SiftLab`:

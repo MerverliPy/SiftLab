@@ -152,7 +152,7 @@ Every successful job generates/serves:
 - **Raw HTML** (snapshot for debugging/re-parsing without re-fetching)
 
 ### 5.6 LabFlow Deployment (`pve3`)
-- **Dedicated VM (preferred over LXC for clean Docker + Chromium isolation):** e.g., `VM 103` (`siftlab`, `tag:lab`), Ubuntu Server 24.04 LTS, **4 vCPU (`host`)**, **10 GB RAM**, **80 GB NVMe thin disk** (`virtio-scsi-single`, `discard=on`, `ssd=1`).
+- **Dedicated VM (preferred over LXC for clean Docker + Chromium isolation):** `VM 104` (`siftlab`, `tag:lab`), Ubuntu Server 24.04 LTS, **4 vCPU (`host`)**, **10 GB RAM**, **80 GB NVMe thin disk** (`virtio-scsi-single`, `discard=on`, `ssd=1`). *(Originally planned as `VM 103`; moved to `104` because LXC `103` hosts `torquesage-research`.)*
 - **Networking:** Static `192.168.137.30/24` (gw `192.168.137.2`), Tailscale node with `tag:lab` ACLs, **L2-blocked from `pve3:22,8006`** matching `lab-dev`.
 - **Ingress:** `tailscale serve` HTTPS at `https://siftlab.tail309be3.ts.net/`, plus a service tile in `lab-dev`'s Homepage dashboard (`Lab Apps` tab).
 - **Host Safety:** `app` container capped at `1g`, `browser-worker` capped at `4g`–`6g`, leaving generous RAM headroom inside the VM and ~16 GiB untouched on `pve3`.
@@ -160,7 +160,7 @@ Every successful job generates/serves:
 ### 5.7 Self-Hosting, Rollout Phases & GitHub Releases Strategy
 - **Rollout phases:**
   - **Phase A (Repo & Local Verification):** Build, test, and publish `MerverliPy/SiftLab` (public MIT repo), `docker-compose.yml`, `.env.example`, GitHub Actions CI/GHCR release pipeline (`ghcr.io/merverlipy/siftlab-app` and `ghcr.io/merverlipy/siftlab-browser`), and `v0.1.0` GitHub Release.
-  - **Phase B (LabFlow Deployment):** Provision `VM 103` (`siftlab`, `192.168.137.30`, `tag:lab`) on `pve3`, apply L2 firewall blocks for `pve3:22,8006`, enable `tailscale serve` HTTPS, deploy the GHCR Compose stack, and add a tile to `lab-dev`'s Homepage dashboard.
+  - **Phase B (LabFlow Deployment):** Provision `VM 104` (`siftlab`, `192.168.137.30`, `tag:lab`) on `pve3`, apply L2 firewall blocks for `pve3:22,8006`, enable `tailscale serve` HTTPS, deploy the GHCR Compose stack, and add a tile to `lab-dev`'s Homepage dashboard.
 - **Repo structure:** `MerverliPy/SiftLab` with MIT license, `README.md`, `CHANGELOG.md`, `docker-compose.yml`, `.env.example`, `docs/`, `app/`, and `browser-worker/`.
 - **Release discipline:** Every release (`v0.1.0`, `v0.2.0`, …) includes a `CHANGELOG.md` entry and detailed GitHub Release notes covering new features, breaking changes, upgrade commands, and verified test status.
 

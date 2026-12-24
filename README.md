@@ -4,7 +4,7 @@
 
 Built with 100% free, open-source tools. SiftLab separates the lightweight control plane (`siftlab-app`) from an isolated headless Chromium worker (`siftlab-browser`) so leaked browser tabs can never take down your UI, API, or database.
 
-## Highlights (`v0.1.0`)
+## Highlights (`v0.1.2`)
 - **Two-Container Split (Hardened Option A):** `siftlab-app` (FastAPI, HTMX dark-slate UI, SQLite WAL, `uvicorn --workers 1`, bounded `ProcessPoolExecutor`) + `siftlab-browser` (zero `/data` mount, `init: true`, `mem_limit: 4g`, `shm_size: 1g`, `os.killpg` reaping, `429 Retry-After`, `DELETE /internal/fetch/{job_id}`).
 - **Smart Fetcher Escalation:** Fast HTTP/TLS first → dynamic Playwright → Stealth anti-bot only when needed, with full attempt-by-attempt escalation trace.
 - **Adaptive Selector Lab:** Snapshot-first selector testing with direct vs. `adaptive_relocated` match badges.

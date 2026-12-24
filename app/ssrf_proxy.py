@@ -105,7 +105,13 @@ def validate_and_pin_host(
         if is_ip_blocked(ip, allow_private=allow_private):
             raise SSRFBlockedError(f"Target {host!r} resolved to blocked IP {ip}")
 
-    return PinnedTarget(scheme=scheme, host=host, port=port, pinned_ip=resolved[0])
+    # Prefer IPv4 deterministically so containers without IPv6 egress never fail
+    # randomly due to set/hash ordering.
+    resolved_sorted = sorted(
+        resolved,
+        key=lambda addr: (ipaddress.ip_address(addr.split("%", 1)[0]).version != 4, addr),
+    )
+    return PinnedTarget(scheme=scheme, host=host, port=port, pinned_ip=resolved_sorted[0])
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

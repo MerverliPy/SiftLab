@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Settings & API Keys — SiftLab{% endblock %}
+{% block content %}
+<div class="grid md:grid-cols-2 gap-5">
+  <div class="bg-panel border border-line rounded-lg p-5">
+    <h1 class="text-base font-semibold text-white mb-3">API Keys (Admin Only)</h1>
+    <form method="post" action="/api/v1/keys" class="space-y-3 mb-5">
+      <input name="name" required placeholder="e.g. opencode-agent" class="w-full px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white" />
+      <div class="flex flex-wrap gap-3 text-xs text-slate-300">
+        {% for s in valid_scopes %}
+        <label class="flex items-center gap-1.5">
+          <input type="checkbox" name="scopes" value="{{ s }}" {% if s == 'jobs:read' %}checked{% endif %} />
+          <code>{{ s }}</code>
+        </label>
+        {% endfor %}
+      </div>
+      <button type="submit" class="px-4 py-2 rounded-md bg-accent text-slate-950 font-semibold text-xs">Generate Key</button>
+    </form>
+    <div class="space-y-2">
+      {% for k in keys %}
+      <div class="flex items-center justify-between text-xs bg-canvas border border-line rounded p-2.5">
+        <div>
+          <div class="text-white font-medium">{{ k.name }} <span class="font-mono text-slate-400">{{ k.key_prefix }}…</span></div>
+          <div class="text-slate-400">{{ k.scopes|join(", ") }} {% if k.revoked_at %}<span class="text-rose-400">(revoked)</span>{% endif %}</div>
+        </div>
+      </div>
+      {% else %}
+      <div class="text-xs text-slate-400">No API keys created yet.</div>
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="bg-panel border border-line rounded-lg p-5 space-y-3">
+    <h2 class="text-base font-semibold text-white">System Health</h2>
+    <div class="text-xs space-y-2 font-mono">
+      <div class="flex justify-between"><span>App Version</span><span class="text-white">v{{ version }}</span></div>
+      <div class="flex justify-between"><span>Browser Worker</span><span class="text-white">{{ bw_status }}</span></div>
+      <div class="flex justify-between"><span>Private Networks (SSRF)</span><span class="text-white">{% if allow_private %}Allowed (opt-in){% else %}Blocked (default-deny){% endif %}</span></div>
+      <div class="flex justify-between"><span>Artifact Retention</span><span class="text-white">{{ retention_days }} days</span></div>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{% block title %}SiftLab{% endblock %} — Self-Hosted Adaptive Web Extraction</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            canvas: '#0B1120',
+            panel: '#111827',
+            card: '#1E293B',
+            line: '#334155',
+            accent: '#38BDF8',
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="bg-canvas text-slate-100 min-h-screen font-sans antialiased">
+  <header class="border-b border-line bg-panel/90 backdrop-blur sticky top-0 z-20">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-6">
+        <a href="/" class="text-lg font-bold tracking-tight text-white flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-accent"></span>SiftLab
+          <span class="text-xs font-mono text-slate-400">v{{ version }}</span>
+        </a>
+        <nav class="flex items-center gap-4 text-sm">
+          <a href="/jobs" class="{% if active_nav == 'jobs' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Jobs</a>
+          <a href="/lab" class="{% if active_nav == 'lab' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Selector Lab</a>
+          <a href="/profiles" class="{% if active_nav == 'profiles' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Profiles</a>
+          <a href="/settings" class="{% if active_nav == 'settings' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Settings</a>
+        </nav>
+      </div>
+      <div class="flex items-center gap-3 text-xs">
+        <span class="px-2.5 py-1 rounded-full border border-line bg-card flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full {% if bw_status == 'online' %}bg-emerald-400{% else %}bg-amber-400{% endif %}"></span>
+          Browser Worker: {{ bw_status }}
+        </span>
+        <form method="post" action="/logout">
+          <button type="submit" class="text-slate-400 hover:text-white">Logout</button>
+        </form>
+      </div>
+    </div>
+  </header>
+  <main class="max-w-7xl mx-auto px-4 py-6">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

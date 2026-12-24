@@ -1,0 +1,219 @@
+"""Connect-time IP-pinning SSRF policy and HTTP/CONNECT egress proxy.
+
+Prevents DNS rebinding (TOCTOU) and redirect/subresource SSRF against private
+LANs, loopback, link-local metadata, and Tailscale (100.64.0.0/10) without
+requiring NET_ADMIN container privileges.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import socket
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import urlsplit
+
+TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+ALLOWED_SCHEMES = {"http", "https"}
+
+
+class SSRFBlockedError(ValueError):
+    """Raised when a URL scheme, host, or resolved IP violates egress policy."""
+
+
+@dataclass(frozen=True)
+class PinnedTarget:
+    scheme: str
+    host: str
+    port: int
+    pinned_ip: str
+
+
+def is_ip_blocked(ip_str: str, allow_private: bool = False) -> bool:
+    """Return True if the given IP literal must be denied by egress policy."""
+    try:
+        ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    except ValueError:
+        return True
+
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if allow_private:
+        return ip.is_unspecified or ip.is_multicast
+
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return True
+    if ip.version == 4 and ip in TAILSCALE_CGNAT:
+        return True
+    return False
+
+
+def _default_resolver(host: str, port: int) -> list[str]:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    return list({info[4][0] for info in infos})
+
+
+def validate_and_pin_host(
+    url_or_host: str,
+    allow_private: bool = False,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> PinnedTarget:
+    """Validate URL scheme, resolve DNS once, check every IP, and return one pinned IP."""
+    if "://" in url_or_host:
+        parsed = urlsplit(url_or_host)
+        scheme = parsed.scheme.lower()
+        if scheme not in ALLOWED_SCHEMES:
+            raise SSRFBlockedError(f"Disallowed URL scheme: {scheme!r}")
+        host = parsed.hostname
+        if not host:
+            raise SSRFBlockedError("URL is missing a hostname")
+        port = parsed.port or (443 if scheme == "https" else 80)
+    else:
+        scheme = "connect"
+        host_part, sep, port_str = url_or_host.rpartition(":")
+        if sep and port_str.isdigit():
+            host = host_part.strip("[]")
+            port = int(port_str)
+        else:
+            host = url_or_host.strip("[]")
+            port = 443
+
+    # Fast path for IP literals
+    try:
+        ipaddress.ip_address(host)
+        resolved = [host]
+    except ValueError:
+        resolve_fn = resolver or _default_resolver
+        try:
+            resolved = resolve_fn(host, port)
+        except socket.gaierror as exc:
+            raise SSRFBlockedError(f"DNS resolution failed for {host!r}: {exc}") from exc
+
+    if not resolved:
+        raise SSRFBlockedError(f"No DNS records returned for {host!r}")
+
+    for ip in resolved:
+        if is_ip_blocked(ip, allow_private=allow_private):
+            raise SSRFBlockedError(f"Target {host!r} resolved to blocked IP {ip}")
+
+    return PinnedTarget(scheme=scheme, host=host, port=port, pinned_ip=resolved[0])
+
+
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    try:
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            writer.write(chunk)
+            await writer.drain()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            pass
+
+
+class SSRFEgressProxy:
+    """Lightweight async HTTP & CONNECT proxy enforcing connect-time IP pinning."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = 8899, allow_private: bool = False) -> None:
+        self.host = host
+        self._requested_port = port
+        self.port = port
+        self.allow_private = allow_private
+        self._server: asyncio.AbstractServer | None = None
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle_client, self.host, self._requested_port)
+        sock = self._server.sockets[0]
+        self.port = sock.getsockname()[1]
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _send_error(self, writer: asyncio.StreamWriter, status: int, message: str) -> None:
+        body = message.encode("utf-8")
+        writer.write(
+            f"HTTP/1.1 {status} {message}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n".encode("ascii")
+            + body
+        )
+        await writer.drain()
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request_line = await asyncio.wait_for(reader.readline(), timeout=15)
+            if not request_line:
+                writer.close()
+                await writer.wait_closed()
+                return
+
+            parts = request_line.decode("latin-1").strip().split()
+            if len(parts) < 3:
+                await self._send_error(writer, 400, "Bad Request")
+                return
+
+            method, target, version = parts[0], parts[1], parts[2]
+            headers: list[bytes] = []
+            while True:
+                line = await asyncio.wait_for(reader.readline(), timeout=15)
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                headers.append(line)
+
+            try:
+                pinned = validate_and_pin_host(target, allow_private=self.allow_private)
+            except SSRFBlockedError as exc:
+                await self._send_error(writer, 403, f"SSRF Blocked: {exc}")
+                return
+
+            try:
+                upstream_r, upstream_w = await asyncio.wait_for(
+                    asyncio.open_connection(pinned.pinned_ip, pinned.port),
+                    timeout=15,
+                )
+            except Exception as exc:
+                await self._send_error(writer, 502, f"Bad Gateway: {exc}")
+                return
+
+            if method.upper() == "CONNECT":
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                await asyncio.gather(_pipe(reader, upstream_w), _pipe(upstream_r, writer))
+                return
+
+            # Plain HTTP proxy forward using origin-form path
+            parsed = urlsplit(target)
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+            upstream_w.write(f"{method} {path} {version}\r\n".encode("latin-1"))
+            for hdr in headers:
+                if not hdr.lower().startswith(b"proxy-"):
+                    upstream_w.write(hdr)
+            upstream_w.write(b"\r\n")
+            await upstream_w.drain()
+            await asyncio.gather(_pipe(reader, upstream_w), _pipe(upstream_r, writer))
+        except Exception:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass

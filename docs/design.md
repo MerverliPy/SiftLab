@@ -1,0 +1,176 @@
+# SiftLab — Product & UX Design
+
+> **Tagline:** *Self-hosted adaptive web extraction, zero bloat.*  
+> **Companion docs:** [Technical Architecture](architecture.md) · [Brainstorming Spec](superpowers/specs/2026-12-24-siftlab-design.md)
+
+---
+
+## 1. Design Goals & Principles
+
+SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser containers with a calm, transparent control panel that anyone can self-host.
+
+1. **Explain every fetch:** Never just say *"failed"* or *"success"*. Always show which tier ran (`HTTP`, `Dynamic`, `Stealth`), how long it took, HTTP status, and *why* it escalated.
+2. **Respect the target & the user's time:** Selector Lab tests against the **last captured HTML snapshot** by default (instant, zero wasted requests) and only re-fetches when asked.
+3. **Calm, zero-build UI:** Match the dark-slate aesthetic of **LabFlow's Homepage** dashboard using server-rendered HTML + HTMX + Tailwind CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA.
+4. **Honest about limits:** CAPTCHAs and hard anti-bot gates render clearly as `Blocked` with diagnostic details rather than faking reliability.
+5. **API-first for automation & future channels:** Every UI button maps cleanly to `/api/v1/*`, making the `v0.2.0` optional Discord bot and MCP server thin adapters over the same platform.
+
+---
+
+## 2. Pain-Point → Solution Matrix
+
+| Common Scraping Pain Point | How SiftLab Solves It (`v0.1.0`) |
+| :--- | :--- |
+| Selectors break silently after redesigns | **Adaptive Selector Lab** saves Scrapling fingerprints and flags fields as `Direct` vs. `Relocated` (with similarity score). |
+| Headless browsers eat RAM & crash the app | **Two-container split** (`browser-worker` isolated with `mem_limit: 4g`, `shm_size: 1g`, `init: true`, per-job `os.killpg` reaping) + **HTTP-first smart escalation**. |
+| Scripts crash with no history or retries | **Persistent SQLite job queue** with retries, backoff, status badges, and full escalation trace per job. |
+| Raw HTML wastes LLM tokens / needs cleanup | Built-in **Clean Exports** generating Markdown, JSON, CSV, and Raw HTML for every job. |
+| Hard to self-host or share safely | **Two-container Docker Compose**, public GHCR images, SSRF default-deny, and 3-scope `sfl_` API keys. |
+
+---
+
+## 3. Visual Design System
+
+Cohesive with **LabFlow** (`#0F172A` dark slate, crisp borders, high-contrast status pills):
+
+| Token | Value / Usage |
+| :--- | :--- |
+| **Background** | `#0B1120` (deep slate canvas), `#111827` / `#1E293B` (cards & panels) |
+| **Borders** | `#334155` (subtle 1px dividers) |
+| **Primary Accent** | `#38BDF8` (sky blue — primary buttons, active nav, HTTP tier badge) |
+| **Typography** | System sans-serif for UI; monospace (`ui-monospace`) for URLs, selectors, traces, and JSON/Markdown previews |
+| **Status Badges** | `Queued` (slate) · `Running` (sky, animated pulse) · `Completed` (emerald `#22C55E`) · `Blocked` (amber `#F59E0B`) · `Failed` (rose `#F43F5E`) · `Cancelled` (zinc) |
+| **Tier Badges** | `HTTP` (emerald/sky) · `Dynamic` (violet) · `Stealth` (amber) |
+| **Match Badges** | `Direct` (emerald) · `Relocated` (amber — adaptive match) · `Missing` (rose) |
+
+---
+
+## 4. Navigation & Core Screens (`v0.1.0`)
+
+Top navigation bar (collapses cleanly on mobile):
+**`SiftLab`** | `Jobs` | `New Scrape` | `Selector Lab` | `Profiles` | `Settings` | `[Browser Worker: Online]` *(live pill)*
+
+### 4.1 Dashboard & Jobs Queue (`/` and `/jobs`)
+At-a-glance status bar + live-polling job table (HTMX polls every 2s only while jobs are `queued`/`running`).
+
+```text
++-------------------------------------------------------------------------+
+| SiftLab   [Jobs]  [New Scrape]  [Selector Lab]  [Profiles]  [Settings]  |
+|                                                ● Browser Worker: Online |
++-------------------------------------------------------------------------+
+| [ Active: 2 ]  [ Completed (24h): 48 ]  [ Blocked: 3 ]  [ HTTP%: 79% ]  |
++-------------------------------------------------------------------------+
+| Quick Scrape: [ https://example.com/article        ] [Auto ▼] [Run Now] |
++-------------------------------------------------------------------------+
+| Status     URL                         Tier      Profile      Time      |
+| ● Done     example.com/pricing         HTTP      pricing-v1   210 ms    |
+| ● Done     spa-app.example.com         Dynamic   —            2.4 s     |
+| ● Blocked  protected.example.com       Stealth   —            6.1 s     |
+| ● Running  news.example.com            HTTP...   headlines    1.2 s     |
++-------------------------------------------------------------------------+
+```
+
+### 4.2 Job Detail & Escalation Trace (`/jobs/{id}`)
+Shows *what happened and why*, plus tabbed export viewers and one-click downloads:
+- **Header:** URL, status badge, final tier badge, total duration, HTTP status, `[Open in Selector Lab]`, `[Re-run]`, `[Cancel]` (if active).
+- **Escalation Trace Timeline:**
+  1. `Tier 1 (HTTP)` → `200 OK`, `1.8 KB`, `142 ms` — *Escalated: JS shell detected (`<div id="root">` with 14 visible chars)*
+  2. `Tier 2 (Dynamic)` → `200 OK`, `84.2 KB`, `1,920 ms` — *Succeeded: DOM rendered cleanly*
+- **Output Tabs:**
+  - `Extracted Fields` (table with `Field`, `Value`, `Match Mode` badge: `Direct` / `Relocated` / `Missing`)
+  - `Markdown` (rendered preview + copy button)
+  - `JSON` (syntax-highlighted trace + fields)
+  - `CSV` (flat table + download)
+  - `Raw HTML` (source snapshot preview + download)
+
+### 4.3 Adaptive Selector Lab (`/lab`)
+Two-pane interactive workspace (stacks vertically on mobile) designed around **snapshot-first testing**:
+
+```text
++-------------------------------------------------------------------------+
+| Selector Lab                                                            |
+| Target URL: [ https://example.com/product     ] [Re-fetch URL] [Auto ▼] |
+| Snapshot: Captured 2m ago via Dynamic (84.2 KB)                         |
++------------------------------------+------------------------------------+
+| Selectors (Single-Record v0.1.0)   | Live Extraction Preview            |
+|                                    |                                    |
+| Field: title       [CSS ▼] [✓ Adp] | title     [Direct]                 |
+| [ h1.product-title               ] | "Pro Mechanical Keyboard"          |
+|                                    |                                    |
+| Field: price       [CSS ▼] [✓ Adp] | price     [Relocated 0.89]         |
+| [ .old-price-class               ] | "$129.00" (moved to span.p-val)    |
+|                                    |                                    |
+| [+ Add Field]   [Test on Snapshot] | Profile Name: [ product-page     ] |
+|                                    |                   [Save Profile]   |
++------------------------------------+------------------------------------+
+```
+
+- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` immediately in `<100 ms` with zero outbound traffic.
+- **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, the field renders an amber **`Relocated`** badge with the similarity score so the user knows it *worked* and can optionally update the stored selector.
+
+### 4.4 Profiles (`/profiles`)
+- Simple list of saved **single-record** extraction profiles: name, URL hint, field count, last used, and actions (`Test in Lab`, `Edit`, `Run Scrape`, `Delete`).
+- Clear note in UI that multi-item repeating list profiles (`item_selector`) are coming in `v0.2.0`.
+
+### 4.5 Settings & API Keys (`/settings`) — *Admin Session Only*
+- **API Keys panel:** Create key with name + checkboxes for `jobs:read`, `jobs:write`, `profiles:write`. Displays the full `sfl_...` token **once** in a copy modal; table shows prefix, scopes, last-used timestamp, and `[Revoke]`.
+- **System Health panel:** `app` version (matches GitHub Release tag), `browser-worker` status/RSS/active browsers/`max_browsers` (plus `429` backpressure counter), SQLite size, disk usage, and SSRF policy badge (`Private Networks: Blocked` / `Allowed`).
+- **Retention:** Configurable artifact cleanup age (e.g., default `30 days`).
+
+---
+
+## 5. Export Format Contracts
+
+### `result.json`
+```json
+{
+  "job_id": "job_01J...",
+  "url": "https://example.com/product",
+  "final_url": "https://example.com/product",
+  "status": "completed",
+  "tier_used": "dynamic",
+  "http_status": 200,
+  "duration_ms": 2062,
+  "escalation_trace": [
+    {
+      "attempt": 1,
+      "tier": "http",
+      "status_code": 200,
+      "duration_ms": 142,
+      "bytes": 1840,
+      "outcome": "escalated",
+      "reason": "js_shell_detected"
+    },
+    {
+      "attempt": 2,
+      "tier": "dynamic",
+      "status_code": 200,
+      "duration_ms": 1920,
+      "bytes": 84200,
+      "outcome": "succeeded",
+      "reason": null
+    }
+  ],
+  "fields": {
+    "title": { "value": "Pro Mechanical Keyboard", "match_mode": "direct", "similarity": 1.0 },
+    "price": { "value": "$129.00", "match_mode": "adaptive_relocated", "similarity": 0.89 }
+  },
+  "markdown_path": "/api/v1/jobs/job_01J.../artifacts/markdown",
+  "html_path": "/api/v1/jobs/job_01J.../artifacts/html"
+}
+```
+
+### `content.md`
+Clean article/main-content Markdown stripped of `<script>`, `<style>`, cookie banners, and nav boilerplate—ready to paste directly into LLMs or RAG pipelines.
+
+### `result.csv`
+Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data row per completed job using a single-record profile in `v0.1.0`. (Repeating list rows arrive in `v0.2.0`.)
+
+---
+
+## 6. Future UX Preview: Optional Discord Bot (`v0.2.0`)
+
+Packaged as an optional Compose profile (`--profile discord`) that talks exclusively to `/api/v1/*`:
+- `/scrape url:<url> [mode:auto] [profile:<name>]` → posts a live-updating embed showing current tier & status.
+- Completion embed includes summary fields, tier badge, small Markdown/JSON attachment (under Discord upload limits), and a deep link to `https://<host>/jobs/<id>` for full Selector Lab inspection and large files.
+- Restricted by `DISCORD_ALLOWED_GUILD_IDS` / `DISCORD_ALLOWED_ROLE_IDS`.

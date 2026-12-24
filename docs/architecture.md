@@ -1,0 +1,221 @@
+# SiftLab — Technical Architecture
+
+> **Status:** Hardened blueprint (`v0.1.0` — Option A with 5 non-negotiable hardenings)  
+> **Companion docs:** [Product & UX Design](design.md) · [Brainstorming Spec](superpowers/specs/2026-12-24-siftlab-design.md) · [v0.1.0 Plan](superpowers/plans/2026-12-24-siftlab-v0.1.0.md)
+
+---
+
+## 1. System Overview
+
+**SiftLab** uses a **two-container split** (`app` + isolated `browser-worker`) powered by [`D4Vinci/Scrapling`](https://github.com/D4Vinci/Scrapling). Separating the lightweight API/UI/HTTP plane from the headless Chromium plane ensures runaway browser memory or hung tabs never crash the control plane, while keeping self-hosting to a single `docker compose up` with zero external database or queue services in `v0.1.0`.
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients"]
+        UI_U["Human Operator<br/>(Web Browser)"]
+        API_C["Scripts / AI Agents<br/>(Bearer sfl_... key)"]
+        HP["lab-dev Homepage<br/>(Service Tile Link)"]
+    end
+
+    subgraph Ingress["Private Ingress (Phase B: LabFlow)"]
+        TS["tailscale serve HTTPS<br/>https://siftlab.tail309be3.ts.net/"]
+    end
+
+    subgraph VM["Dedicated Host (pve3 VM 103 or any Docker Host)"]
+        subgraph NetPub["Docker bridge: siftlab-edge"]
+            APP["siftlab-app (FastAPI + HTMX)<br/>mem_limit: 1g · port 8000"]
+        end
+
+        subgraph NetInt["Docker bridge: siftlab-internal (internal: true)"]
+            BW["siftlab-browser (Playwright / Stealth)<br/>mem_limit: 4g · no host ports"]
+        end
+
+        VOL[("/data volume<br/>siftlab.db (WAL)<br/>artifacts/ · adaptive/")]
+
+        APP --- VOL
+        APP -- "HTTP + X-Worker-Token" --> BW
+    end
+
+    UI_U --> TS
+    API_C --> TS
+    HP -.-> TS
+    TS --> APP
+```
+
+---
+
+## 2. LabFlow Deployment Topology (Phase B)
+
+SiftLab runs on **always-on `pve3`** (`Ryzen 5 5600 6C/12T · RTX 3050 · 32 GB RAM · 1.9 TB NVMe`) inside its own isolated VM—keeping `lab-dev` (`VM 102`, 8 GB RAM) lightweight and avoiding any dependence on `CALVINPC` (which sleeps when idle).
+
+| Node / Layer | Spec / Setting | Purpose |
+| :--- | :--- | :--- |
+| **`pve3` Host** | ~26 GiB RAM avail · 1.75 TB NVMe `local-lvm` | Hosts `VM 103` with ~16 GiB RAM still untouched. |
+| **`VM 103` (`siftlab`)** | Ubuntu 24.04 LTS · 4 vCPU (`host`) · 10 GB RAM · 80 GB NVMe thin (`virtio-scsi-single`, `discard=on`, `ssd=1`) | Runs Docker Engine + `SiftLab` Compose stack. |
+| **LAN Backbone** | `192.168.137.30/24` (gw `192.168.137.2`) | Direct 1 GbE link; L2-blocked from `pve3:22,8006` matching `lab-dev`. |
+| **Tailscale Mesh** | `tag:lab` · `https://siftlab.tail309be3.ts.net/` | Tailnet-only HTTPS via `tailscale serve`. Zero public WAN ports. |
+| **`lab-dev` Homepage** | Clickable HTTPS tile in `Lab Apps` tab | Opens SiftLab in its own tab (no iframe / no `nginx-embed-proxy` needed). |
+
+> **Container RAM budget inside `VM 103`:** `siftlab-app` capped at `1g`, `siftlab-browser` capped at `4g` (configurable up to `6g` via `.env`), leaving ample headroom for OS page cache, Docker, and SQLite WAL checkpoints.
+
+---
+
+## 3. Component Responsibilities
+
+### 3.1 `siftlab-app` Container
+- **Runtime:** Python 3.12+, FastAPI, **Uvicorn (`--workers 1` enforced)**, Jinja2 + HTMX + Tailwind CSS (no Node.js build step in container).
+- **Subsystems:**
+  - **Web UI Router:** Server-rendered dark-slate dashboard, job monitor (HTMX 2s polling while active), Selector Lab, Profiles, API Keys, Settings.
+  - **REST API Router (`/api/v1/*`):** Full programmatic access for job creation, status/trace inspection, profile management, and artifact downloads.
+  - **Auth Middleware:** Session cookie for admin UI (`SIFTLAB_ADMIN_PASSWORD`) + SHA-256 hashed Bearer API keys (`sfl_...`) for API clients.
+  - **Narrow Adapter Interfaces:** `JobStore`, `BrowserClient`, and `ArtifactStore` protocols keep business logic decoupled so `v0.3.0`'s optional Postgres/Redis profile stays additive.
+  - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), exponential backoff retries, timeouts, and cancellation flags.
+  - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound Scrapling/lxml matching, adaptive relocation, and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling.
+  - **Smart Escalation Router:** Orchestrates Tier 1 (`http`) → Tier 2 (`dynamic`) → Tier 3 (`stealth`) fallback logic and persists an attempt-by-attempt trace.
+  - **Tier 1 HTTP Fetcher:** Scrapling `Fetcher` (TLS/JA3 & browser header impersonation) running through the connect-time IP-pinning SSRF egress proxy.
+  - **Artifact Retention Sweep:** Daily background sweep deleting expired `/data/artifacts/<job_id>/` directories past configured retention days.
+
+### 3.2 `siftlab-browser` Container (`browser-worker`)
+- **Runtime:** Python 3.12+, FastAPI (internal only), `scrapling[fetchers]` + Playwright Chromium, **`init: true` (`tini`)** for PID 1 zombie reaping.
+- **Network Isolation:** Attached **only** to `siftlab-internal` (`internal: true` bridge in Docker Compose) with zero published host ports and **zero `/data` mount** (zero access to SQLite or API-key hashes). Every request requires `X-Worker-Token: <INTERNAL_WORKER_TOKEN>`.
+- **Engines:**
+  - `dynamic`: Playwright headless Chromium JS rendering.
+  - `stealth`: Scrapling `StealthyFetcher` for anti-bot / Cloudflare interstitial handling.
+- **Stability Guardrails:**
+  - Hard `mem_limit: 4g` and `shm_size: 1g` (prevents Chromium `/dev/shm` crashes).
+  - Concurrency semaphore (`BROWSER_CONCURRENCY=2`); returns **`429 Too Many Requests` + `Retry-After`** when saturated.
+  - **Deadline & Cancellation Contract:** `worker_hard_deadline < app_http_timeout` (5–10 s margin) so the worker always aborts before `app` gives up, preventing phantom concurrency. Supports `DELETE /internal/fetch/{job_id}` for immediate cancellation.
+  - **Deterministic Process Reaping:** Per-job subprocess/context execution with `os.killpg` cleanup on timeout/cancel reclaims 100% of Chromium RSS deterministically—replacing the arbitrary 50-request container bounce.
+  - Stateless `GET <url>` + optional `wait_for_selector` in `v0.1.0` (no cookies or secrets persisted inside the browser worker).
+- **Graceful Degradation:** If `siftlab-browser` is stopped, omitted, or unhealthy, `siftlab-app` reports `browser_worker: unavailable` on `/health` and continues serving Tier 1 (`http`) jobs normally.
+
+---
+
+## 4. Smart Fetcher Escalation Flow
+
+```mermaid
+sequenceDiagram
+    participant U as User / API
+    participant Q as SQLite Job Queue
+    participant E as Escalation Router
+    participant H as Tier 1: HTTP/TLS (app)
+    participant B as Tier 2/3: browser-worker
+    participant P as Parser & Exporter
+
+    U->>Q: POST /api/v1/jobs (url, mode=auto, profile_id?)
+    Q->>E: Dispatch job (status=running)
+    E->>E: SSRF check (scheme, DNS -> IP)
+    E->>H: Fetch URL (impersonated TLS/headers)
+    alt Looks complete (non-empty text, no challenge, selector matched)
+        H-->>E: 200 HTML + timing
+    else JS shell / missing expected selector
+        E->>B: POST /internal/fetch (mode=dynamic)
+        B-->>E: 200 Rendered HTML (or challenge signal)
+        opt Anti-bot / 403 / 503 challenge detected
+            E->>B: POST /internal/fetch (mode=stealth)
+            B-->>E: 200 HTML or blocked diagnostics
+        end
+    end
+    E->>P: Extract fields (adaptive tracking) + build MD/JSON/CSV/HTML
+    P->>Q: Save artifacts, trace rows, job status=completed|blocked|failed
+```
+
+### Escalation Heuristics (Auto Mode)
+- **Tier 1 → Tier 2 (`dynamic`):** Triggered if body is tiny/empty, matches common SPA shells (e.g., `<div id="root"></div>` / `<div id="app"></div>` with very low visible text ratio), or a required profile selector returns 0 matches.
+- **Tier 1/2 → Tier 3 (`stealth`):** Triggered on HTTP `403`/`429`/`503` with challenge signatures (Cloudflare interstitial, JS challenge markers, Turnstile/verification markers).
+- **Honest Blocked State:** If Tier 3 still lands on an interactive CAPTCHA or human verification gate, SiftLab marks the job **`blocked`** with the exact reason and HTTP snapshot rather than looping indefinitely or claiming guaranteed bypass.
+
+---
+
+## 5. Internal Worker API Contract
+
+All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-internal` and require `X-Worker-Token`.
+
+| Method & Path | Purpose | Payload / Response |
+| :--- | :--- | :--- |
+| `GET /internal/health` | Liveness & pool stats | `{ status, active_browsers, max_browsers, requests_served, rss_mb }` |
+| `POST /internal/fetch` | Execute Tier 2 or Tier 3 fetch (`429 Retry-After` if full) | Req: `{ job_id, url, tier: "dynamic"\|"stealth", wait_for_selector?, deadline_ms }` → Res: `{ ok, status_code, final_url, html, duration_ms, detected_challenge?, error? }` |
+| `DELETE /internal/fetch/{job_id}` | Cancel active render (`os.killpg`) | `{ cancelled: bool, job_id }` |
+
+---
+
+## 6. Storage & Data Model (`/data`)
+
+```text
+/data/
+├── siftlab.db              # SQLite database (WAL mode, busy_timeout=5000)
+├── artifacts/
+│   └── <job_id>/
+│       ├── raw.html        # Captured snapshot (used by Selector Lab re-parse)
+│       ├── content.md      # Clean LLM-ready Markdown
+│       ├── result.json     # Metadata + escalation trace + extracted fields
+│       └── result.csv      # Flattened single-record fields (when profile used)
+└── adaptive/               # Scrapling adaptive element fingerprint store
+```
+
+### Core SQLite Tables (`v0.1.0`)
+| Table | Key Columns |
+| :--- | :--- |
+| `jobs` | `id`, `url`, `mode` (`auto`/`http`/`dynamic`/`stealth`), `profile_id` (nullable), `status` (`queued`/`running`/`completed`/`blocked`/`failed`/`cancelled`), `locked_by`, `lease_expires_at`, `attempt`, `max_attempts`, `run_after`, `cancel_requested`, `tier_used`, `http_status`, `error_summary`, `created_at`, `started_at`, `finished_at` |
+| `job_attempts` | `id`, `job_id`, `attempt_num`, `tier`, `status_code`, `duration_ms`, `bytes`, `escalation_reason`, `outcome`, `created_at` |
+| `profiles` | `id`, `name`, `description`, `target_url_pattern`, `selectors_json` (flat named field list: `name`, `selector`, `type` css/xpath/text, `adaptive` bool, `required` bool), `updated_at` |
+| `extraction_results` | `id`, `job_id`, `profile_id`, `field_name`, `value`, `match_mode` (`direct`/`adaptive_relocated`/`missing`), `similarity` |
+| `api_keys` | `id`, `name`, `key_prefix` (`sfl_...`), `key_hash` (SHA-256), `scopes` (`jobs:read`, `jobs:write`, `profiles:write`), `last_used_at`, `revoked_at`, `created_at` |
+| `settings` | `key`, `value`, `updated_at` (non-secret runtime preferences such as retention days and default timeouts) |
+
+---
+
+## 7. Security Model
+
+### 7.1 Auth & Scopes
+- **Web UI Admin Session:** Single password configured via `SIFTLAB_ADMIN_PASSWORD` in `.env`, issued as an `HttpOnly`, `SameSite=Lax` signed cookie. Only the admin session can create/revoke API keys or edit settings.
+- **API Keys (`sfl_<random>`):** Shown once on creation, stored solely as SHA-256 hashes. Three scopes:
+  - `jobs:read` — list/inspect jobs, attempts, and download artifacts.
+  - `jobs:write` — create/cancel jobs and run Selector Lab snapshot/re-fetch tests.
+  - `profiles:write` — create, update, and delete extraction profiles.
+
+> **Atomic artifacts:** All files under `/data/artifacts/<job_id>/` are written to a temp file and atomically moved into place via `os.replace` (never stored as SQLite BLOBs). Exports use short-lived read queries so `-wal` checkpoints are never pinned.
+
+### 7.2 Outbound SSRF Defense-in-Depth (Connect-Time IP-Pinning Proxy)
+Because `VM 103` sits on `192.168.137.0/24` and the `tag:lab` Tailscale mesh, naive pre-flight URL checks fail against TTL=0 DNS rebinding and Chromium subresource/redirect bypasses. Outbound fetches enforce SSRF protection at **`connect()` time** (zero `NET_ADMIN` required, so rootless Docker & restricted VPS self-hosters keep working):
+1. Allowed schemes: `http` and `https` only (rejects `file://`, `ftp://`, `gopher://`, etc.).
+2. **In-path IP-pinning HTTP/CONNECT egress proxy:** Resolves hostname once, validates every resolved IP against the blocklist, and dials the validated IP directly—eliminating DNS rebinding TOCTOU:
+   - Loopback (`127.0.0.0/8`, `::1`)
+   - RFC1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+   - Link-local & cloud metadata (`169.254.0.0/16`, `fe80::/10`)
+   - Tailscale CGNAT (`100.64.0.0/10`)
+   - Multicast/reserved ranges
+3. **Both tiers routed identically:** Tier 1 (`curl_cffi`/Scrapling `Fetcher`) and Tiers 2/3 (Chromium via proxy config) pass every request, redirect hop, and iframe/subresource through the same validator.
+4. **Opt-in override:** `SIFTLAB_ALLOW_PRIVATE_NETWORKS=false` by default. Setting it to `true` allows homelab users to explicitly scrape internal apps.
+
+### 7.3 Secrets Hygiene
+- `.env` is gitignored; repository ships `.env.example` only.
+- `INTERNAL_WORKER_TOKEN` and `SIFTLAB_ADMIN_PASSWORD` are never logged or returned by any API endpoint.
+
+---
+
+## 8. Release & CI/CD Pipeline
+
+- **Repository:** `https://github.com/MerverliPy/SiftLab` (public, MIT License).
+- **GitHub Actions Workflows:**
+  - **On PR / push to `main`:** Run `pytest` unit/integration tests (mocked fetchers, TTL=0 DNS-rebinding/redirect/`100.64.0.0/10` SSRF suite, lease/SIGKILL recovery, adaptive relocation) on **`ubuntu-latest`** *(free for public repos, safe against untrusted fork PRs)*.
+  - **On tag `v*`:** Build **`linux/amd64`** Docker images (`arm64` deferred until CI timing is verified) and push to:
+    - `ghcr.io/merverlipy/siftlab-app:<version>` + `:latest`
+    - `ghcr.io/merverlipy/siftlab-browser:<version>` + `:latest`
+  - **Self-Hosted Runner Evaluation:** For a **public** GitHub repo, do **not** attach PR checks from arbitrary forks to a `pve3` self-hosted runner (untrusted PR code execution risk inside the homelab). Keep `pull_request` on free `ubuntu-latest`; optionally add an isolated, ephemeral self-hosted runner scoped **strictly** to trusted `push` on `main` / `tag v*` image builds.
+  - **GitHub Release:** Detailed release notes from `CHANGELOG.md` covering features, breaking changes, upgrade commands, and verification notes.
+
+---
+
+## 9. Planned Evolution (`v0.2.0` → `v0.3.0`)
+
+- **`v0.2.0`:**
+  - Optional **`discord-bot` Compose profile** calling `/api/v1/*` with a scoped API key (slash commands, progress embeds, small export attachments + Web UI links).
+  - **Repeating list/container extraction** (`item_selector` producing multiple JSON objects / CSV rows per page).
+  - Built-in **MCP server** (connecting directly to OpenCode on `lab-dev`).
+  - **Spider engine** with sitemap discovery, domain rate limiting, and pause/resume checkpoints.
+- **`v0.3.0`:**
+  - Cron **scheduler** for recurring jobs.
+  - DOM/content **change diffing + webhook alerts**.
+  - Bring-your-own **proxy pool manager** (health checks & rotation).
+  - Optional **Postgres + Redis** Compose profile for multi-node workers.

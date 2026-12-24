@@ -46,18 +46,27 @@ try:
         if wait_for:
             kwargs["wait_selector"] = wait_for
         page = StealthyFetcher.fetch(url, **kwargs)
+        html = getattr(page, "html_content", None) or str(page)
+        status = getattr(page, "status", 200)
+        final_url = getattr(page, "url", url)
     else:
-        from scrapling.fetchers import DynamicFetcher
-        kwargs = {"headless": True, "network_idle": True}
+        from playwright.sync_api import sync_playwright
+        launch_kwargs = {"headless": True}
         if proxy:
-            kwargs["proxy"] = proxy
-        if wait_for:
-            kwargs["wait_selector"] = wait_for
-        page = DynamicFetcher.fetch(url, **kwargs)
-
-    html = getattr(page, "html_content", None) or str(page)
-    status = getattr(page, "status", 200)
-    final_url = getattr(page, "url", url)
+            launch_kwargs["proxy"] = {"server": proxy}
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            try:
+                context = browser.new_context()
+                pg = context.new_page()
+                resp = pg.goto(url, wait_until="networkidle", timeout=35000)
+                if wait_for:
+                    pg.wait_for_selector(wait_for, timeout=15000)
+                html = pg.content()
+                status = resp.status if resp is not None else 200
+                final_url = pg.url
+            finally:
+                browser.close()
     out = {
         "ok": True,
         "status_code": status,

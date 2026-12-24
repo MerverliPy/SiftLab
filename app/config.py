@@ -31,6 +31,7 @@ class Settings:
     lease_duration_s: int
     poll_interval_s: float
     process_pool_workers: int
+    ssrf_proxy_host: str = "127.0.0.1"
 
     @property
     def db_path(self) -> Path:
@@ -69,6 +70,7 @@ class Settings:
             app_http_timeout_s=app_timeout,
             worker_hard_deadline_s=worker_deadline,
             allow_private_networks=_env_bool("SIFTLAB_ALLOW_PRIVATE_NETWORKS", False),
+            ssrf_proxy_host=os.getenv("SSRF_PROXY_HOST", "127.0.0.1"),
             ssrf_proxy_port=int(os.getenv("SSRF_PROXY_PORT", "8899")),
             artifact_retention_days=max(1, int(os.getenv("ARTIFACT_RETENTION_DAYS", "30"))),
             lease_duration_s=max(30, int(os.getenv("LEASE_DURATION_S", "90"))),

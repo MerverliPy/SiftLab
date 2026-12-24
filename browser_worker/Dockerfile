@@ -12,7 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 RUN pip install "fastapi>=0.115.0,<1.0.0" "uvicorn[standard]>=0.30.0,<1.0.0" "scrapling[fetchers]>=0.2.99" && \
-    python -m playwright install --with-deps chromium
+    python -m playwright install --with-deps chromium && \
+    python -m patchright install --with-deps chromium
 
 COPY browser_worker ./browser_worker
 

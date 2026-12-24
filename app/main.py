@@ -75,7 +75,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         app_http_timeout_s=cfg.app_http_timeout_s,
         worker_hard_deadline_s=cfg.worker_hard_deadline_s,
     )
-    proxy = SSRFEgressProxy(host="127.0.0.1", port=cfg.ssrf_proxy_port, allow_private=cfg.allow_private_networks)
+    proxy = SSRFEgressProxy(host=cfg.ssrf_proxy_host, port=cfg.ssrf_proxy_port, allow_private=cfg.allow_private_networks)
     runner = JobRunner(
         settings=cfg,
         store=store,

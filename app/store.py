@@ -142,8 +142,33 @@ class SqliteJobStore:
         conn = self._connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            self._migrate_v020(conn)
         finally:
             conn.close()
+
+    @staticmethod
+    def _migrate_v020(conn: sqlite3.Connection) -> None:
+        migrations: dict[str, list[tuple[str, str]]] = {
+            "profiles": [
+                ("item_selector", "TEXT DEFAULT NULL"),
+                ("item_selector_type", "TEXT NOT NULL DEFAULT 'css'"),
+            ],
+            "extraction_results": [
+                ("row_index", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+            "jobs": [
+                ("parent_job_id", "TEXT DEFAULT NULL"),
+                ("created_by_key_id", "TEXT DEFAULT NULL"),
+            ],
+        }
+        for table, columns in migrations.items():
+            existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col_name, col_def in columns:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_results_job_row ON extraction_results(job_id, row_index)"
+        )
 
     def create_job(
         self,
@@ -152,19 +177,29 @@ class SqliteJobStore:
         profile_id: str | None = None,
         wait_for_selector: str | None = None,
         max_attempts: int = 3,
+        created_by_key_id: str | None = None,
     ) -> dict[str, Any]:
         job_id = _new_id("job")
         now = _utc_now()
         with self._write_tx() as conn:
             conn.execute(
                 """
-                INSERT INTO jobs (id, url, mode, profile_id, wait_for_selector, status, max_attempts, run_after, created_at)
-                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                INSERT INTO jobs (id, url, mode, profile_id, wait_for_selector, status, max_attempts, run_after, created_at, created_by_key_id)
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 """,
-                (job_id, url, mode, profile_id, wait_for_selector, max_attempts, now, now),
+                (job_id, url, mode, profile_id, wait_for_selector, max_attempts, now, now, created_by_key_id),
             )
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row)
+
+    def count_active_jobs_for_key(self, key_id: str) -> int:
+        with self._read_conn() as conn:
+            return int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM jobs WHERE created_by_key_id = ? AND status IN ('queued', 'running')",
+                    (key_id,),
+                ).fetchone()[0]
+            )
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._read_conn() as conn:
@@ -326,28 +361,65 @@ class SqliteJobStore:
     def save_extraction_results(
         self, job_id: str, profile_id: str | None, fields: dict[str, dict[str, Any]]
     ) -> None:
+        self.save_extraction_records(job_id, profile_id, [fields])
+
+    def save_extraction_records(
+        self,
+        job_id: str,
+        profile_id: str | None,
+        records: list[dict[str, dict[str, Any]]],
+    ) -> None:
         with self._write_tx() as conn:
             conn.execute("DELETE FROM extraction_results WHERE job_id = ?", (job_id,))
-            for name, info in fields.items():
-                conn.execute(
-                    """
-                    INSERT INTO extraction_results (job_id, profile_id, field_name, value, match_mode, similarity)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        profile_id,
-                        name,
-                        info.get("value"),
-                        info.get("match_mode", "missing"),
-                        float(info.get("similarity", 0.0)),
-                    ),
-                )
+            for row_index, fields in enumerate(records):
+                for name, info in fields.items():
+                    conn.execute(
+                        """
+                        INSERT INTO extraction_results (
+                            job_id, profile_id, row_index, field_name, value, match_mode, similarity
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            job_id,
+                            profile_id,
+                            row_index,
+                            name,
+                            info.get("value"),
+                            info.get("match_mode", "missing"),
+                            float(info.get("similarity", 0.0)),
+                        ),
+                    )
+
+    def get_extraction_records(self, job_id: str) -> list[dict[str, Any]]:
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT row_index, field_name, value, match_mode, similarity
+                FROM extraction_results
+                WHERE job_id = ?
+                ORDER BY row_index ASC, id ASC
+                """,
+                (job_id,),
+            ).fetchall()
+        grouped: dict[int, dict[str, dict[str, Any]]] = {}
+        for r in rows:
+            idx = int(r["row_index"])
+            grouped.setdefault(idx, {})[r["field_name"]] = {
+                "value": r["value"],
+                "match_mode": r["match_mode"],
+                "similarity": r["similarity"],
+            }
+        return [{"row_index": idx, "fields": grouped[idx]} for idx in sorted(grouped)]
 
     def get_extraction_results(self, job_id: str) -> dict[str, dict[str, Any]]:
         with self._read_conn() as conn:
             rows = conn.execute(
-                "SELECT field_name, value, match_mode, similarity FROM extraction_results WHERE job_id = ?",
+                """
+                SELECT field_name, value, match_mode, similarity
+                FROM extraction_results
+                WHERE job_id = ? AND row_index = 0
+                """,
                 (job_id,),
             ).fetchall()
             return {

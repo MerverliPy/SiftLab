@@ -32,6 +32,10 @@ class Settings:
     poll_interval_s: float
     process_pool_workers: int
     ssrf_proxy_host: str = "127.0.0.1"
+    max_http_response_bytes: int = 10_485_760
+    max_queued_jobs_per_key: int = 50
+    ssrf_pipe_idle_timeout_s: float = 60.0
+    max_extract_items: int = 500
 
     @property
     def db_path(self) -> Path:
@@ -76,4 +80,8 @@ class Settings:
             lease_duration_s=max(30, int(os.getenv("LEASE_DURATION_S", "90"))),
             poll_interval_s=max(0.05, float(os.getenv("POLL_INTERVAL_S", "0.5"))),
             process_pool_workers=max(1, int(os.getenv("PROCESS_POOL_WORKERS", "2"))),
+            max_http_response_bytes=max(1024, int(os.getenv("MAX_HTTP_RESPONSE_BYTES", "10485760"))),
+            max_queued_jobs_per_key=max(1, int(os.getenv("MAX_QUEUED_JOBS_PER_KEY", "50"))),
+            ssrf_pipe_idle_timeout_s=max(1.0, float(os.getenv("SSRF_PIPE_IDLE_TIMEOUT_S", "60"))),
+            max_extract_items=max(1, int(os.getenv("MAX_EXTRACT_ITEMS", "500"))),
         )

@@ -132,12 +132,15 @@ async def _pipe(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     idle_timeout_s: float = 60.0,
-) -> None:
+) -> bool:
+    """Copy bytes from reader to writer; return True if stopped by idle timeout."""
+    timed_out = False
     try:
         while True:
             try:
                 chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout_s)
             except asyncio.TimeoutError:
+                timed_out = True
                 break
             if not chunk:
                 break
@@ -151,6 +154,29 @@ async def _pipe(
             await writer.wait_closed()
         except Exception:
             pass
+    return timed_out
+
+
+async def _relay_bidirectional(
+    client_r: asyncio.StreamReader,
+    client_w: asyncio.StreamWriter,
+    upstream_r: asyncio.StreamReader,
+    upstream_w: asyncio.StreamWriter,
+    idle_timeout_s: float = 60.0,
+) -> None:
+    """Relay both directions, cancelling the peer pipe only on idle timeout (not EOF)."""
+    t_up = asyncio.create_task(_pipe(client_r, upstream_w, idle_timeout_s=idle_timeout_s))
+    t_down = asyncio.create_task(_pipe(upstream_r, client_w, idle_timeout_s=idle_timeout_s))
+    done, pending = await asyncio.wait({t_up, t_down}, return_when=asyncio.FIRST_COMPLETED)
+    if pending:
+        timed_out = any(
+            (not t.cancelled() and t.exception() is None and bool(t.result()))
+            for t in done
+        )
+        if timed_out:
+            for task in pending:
+                task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 class SSRFEgressProxy:
@@ -232,10 +258,7 @@ class SSRFEgressProxy:
             if method.upper() == "CONNECT":
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
-                await asyncio.gather(
-                    _pipe(reader, upstream_w, idle_timeout_s=self.idle_timeout_s),
-                    _pipe(upstream_r, writer, idle_timeout_s=self.idle_timeout_s),
-                )
+                await _relay_bidirectional(reader, writer, upstream_r, upstream_w, idle_timeout_s=self.idle_timeout_s)
                 return
 
             # Plain HTTP proxy forward using origin-form path
@@ -249,10 +272,7 @@ class SSRFEgressProxy:
                     upstream_w.write(hdr)
             upstream_w.write(b"\r\n")
             await upstream_w.drain()
-            await asyncio.gather(
-                _pipe(reader, upstream_w, idle_timeout_s=self.idle_timeout_s),
-                _pipe(upstream_r, writer, idle_timeout_s=self.idle_timeout_s),
-            )
+            await _relay_bidirectional(reader, writer, upstream_r, upstream_w, idle_timeout_s=self.idle_timeout_s)
         except Exception:
             try:
                 writer.close()

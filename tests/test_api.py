@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -115,3 +116,283 @@ def test_selector_lab_snapshot_reparse_and_artifacts(tmp_path: Path):
     html_art = client.get(f"/api/v1/jobs/{job['id']}/artifacts/html")
     assert html_art.status_code == 200
     assert "SiftLab Test" in html_art.text
+
+
+def test_auth_status_split_401_vs_403(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    # Missing, malformed, and invalid credentials all return 401.
+    assert client.get("/api/v1/jobs").status_code == 401
+    assert client.get("/api/v1/jobs", headers={"Authorization": "Token nope"}).status_code == 401
+    assert client.get("/api/v1/jobs", headers={"Authorization": "Bearer"}).status_code == 401
+    assert client.get("/api/v1/jobs", headers={"Authorization": "Bearer sfl_invalid"}).status_code == 401
+
+    # Create keys through the admin UI endpoint.
+    assert client.post("/login", data={"password": "test-password"}).status_code in (200, 303)
+    read_key = client.post(
+        "/api/v1/keys", data={"name": "reader", "scopes": ["jobs:read"]}
+    ).json()
+    revoke_key = client.post(
+        "/api/v1/keys", data={"name": "temp", "scopes": ["jobs:read"]}
+    ).json()
+    assert client.delete(f"/api/v1/keys/{revoke_key['id']}").status_code == 200
+    client.cookies.clear()
+
+    # Revoked key is authentication failure -> 401, not 403.
+    revoked_headers = {"Authorization": f"Bearer {revoke_key['raw_key']}"}
+    assert client.get("/api/v1/jobs", headers=revoked_headers).status_code == 401
+
+    # Valid active key lacking required scope -> 403.
+    read_headers = {"Authorization": f"Bearer {read_key['raw_key']}"}
+    assert client.get("/api/v1/jobs", headers=read_headers).status_code == 200
+    assert (
+        client.post("/api/v1/jobs", json={"url": "http://127.0.0.1:9/"}, headers=read_headers).status_code
+        == 403
+    )
+
+
+def test_per_key_queue_cap_429_and_admin_exempt(tmp_path: Path):
+    cfg = replace(
+        _make_settings(tmp_path),
+        allow_private_networks=True,
+        max_queued_jobs_per_key=2,
+    )
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    client.post("/login", data={"password": "test-password"})
+    key_resp = client.post(
+        "/api/v1/keys", data={"name": "writer", "scopes": ["jobs:write", "jobs:read"]}
+    )
+    assert key_resp.status_code == 201
+    raw_key = key_resp.json()["raw_key"]
+    client.cookies.clear()
+
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    payload = {"url": "http://127.0.0.1:9/", "mode": "http"}
+    assert client.post("/api/v1/jobs", json=payload, headers=headers).status_code == 201
+    assert client.post("/api/v1/jobs", json=payload, headers=headers).status_code == 201
+    assert client.post("/api/v1/jobs", json=payload, headers=headers).status_code == 429
+
+    # Admin Web UI session is exempt from the per-key cap.
+    client.post("/login", data={"password": "test-password"})
+    assert client.post("/api/v1/jobs", json=payload).status_code == 201
+
+
+def test_profile_get_and_partial_patch(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    selectors = [
+        {"name": "title", "selector": "h1", "type": "css", "adaptive": True, "required": True}
+    ]
+    created = client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "listing",
+            "description": "Initial",
+            "target_url_pattern": "example.com",
+            "selectors": selectors,
+        },
+    )
+    assert created.status_code == 201
+    profile_id = created.json()["id"]
+
+    fetched = client.get(f"/api/v1/profiles/{profile_id}")
+    assert fetched.status_code == 200
+    body = fetched.json()
+    assert body["id"] == profile_id
+    assert body["item_selector"] is None
+    assert body["item_selector_type"] == "css"
+    assert client.get("/api/v1/profiles/prof_missing").status_code == 404
+
+    patched = client.patch(
+        f"/api/v1/profiles/{profile_id}",
+        json={"item_selector": ".product-card", "item_selector_type": "css"},
+    )
+    assert patched.status_code == 200
+    pbody = patched.json()
+    assert pbody["name"] == "listing"
+    assert pbody["description"] == "Initial"
+    assert pbody["selectors"] == selectors
+    assert pbody["item_selector"] == ".product-card"
+    assert pbody["item_selector_type"] == "css"
+
+    # Partial update preserves omitted fields; explicit null clears item_selector.
+    patched2 = client.patch(
+        f"/api/v1/profiles/{profile_id}", json={"description": "Updated"}
+    )
+    assert patched2.status_code == 200
+    assert patched2.json()["description"] == "Updated"
+    assert patched2.json()["item_selector"] == ".product-card"
+    assert patched2.json()["item_selector_type"] == "css"
+
+    cleared = client.patch(f"/api/v1/profiles/{profile_id}", json={"item_selector": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["item_selector"] is None
+
+    assert client.patch("/api/v1/profiles/prof_missing", json={"description": "x"}).status_code == 404
+    assert client.patch(f"/api/v1/profiles/{profile_id}", json={"name": None}).status_code == 422
+    assert (
+        client.patch(
+            f"/api/v1/profiles/{profile_id}", json={"item_selector_type": "jquery"}
+        ).status_code
+        == 422
+    )
+
+    other = client.post(
+        "/api/v1/profiles",
+        json={"name": "other", "description": "", "target_url_pattern": "", "selectors": []},
+    )
+    assert other.status_code == 201
+    dup = client.patch(f"/api/v1/profiles/{other.json()['id']}", json={"name": "listing"})
+    assert dup.status_code == 409
+
+
+def test_artifact_utf8_byte_slicing_and_headers(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("http://127.0.0.1:9/", mode="http")
+    content = "A😀B"  # 1 + 4 + 1 = 6 UTF-8 bytes
+    artifacts.save_text(job["id"], "raw.html", content)
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    full = client.get(f"/api/v1/jobs/{job['id']}/artifacts/html")
+    assert full.status_code == 200
+    assert full.text == content
+    assert full.headers["X-SiftLab-Truncated"] == "false"
+    assert full.headers["X-SiftLab-Total-Bytes"] == "6"
+
+    split = client.get(
+        f"/api/v1/jobs/{job['id']}/artifacts/html", params={"offset": 0, "max_bytes": 2}
+    )
+    assert split.status_code == 200
+    assert split.text == "A\ufffd"
+    assert split.headers["X-SiftLab-Truncated"] == "true"
+    assert split.headers["X-SiftLab-Total-Bytes"] == "6"
+
+    emoji = client.get(
+        f"/api/v1/jobs/{job['id']}/artifacts/html", params={"offset": 1, "max_bytes": 5}
+    )
+    assert emoji.status_code == 200
+    assert emoji.text == "😀B"
+    assert emoji.headers["X-SiftLab-Truncated"] == "false"
+    assert emoji.headers["X-SiftLab-Total-Bytes"] == "6"
+
+    negative = client.get(
+        f"/api/v1/jobs/{job['id']}/artifacts/html", params={"offset": -1}
+    )
+    assert negative.status_code in (400, 422)
+
+
+def test_job_get_includes_ordered_items_and_row0_fields(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("http://127.0.0.1:9/list", mode="http")
+    records = [
+        {"title": {"value": "First", "match_mode": "direct", "similarity": 1.0}},
+        {"title": {"value": "Second", "match_mode": "direct", "similarity": 1.0}},
+    ]
+    store.save_extraction_records(job["id"], None, records)
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(f"/api/v1/jobs/{job['id']}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["fields"]["title"]["value"] == "First"
+    assert [item["row_index"] for item in body["items"]] == [0, 1]
+    assert [item["fields"]["title"]["value"] for item in body["items"]] == ["First", "Second"]
+
+
+def test_lab_test_supports_item_selector_multi_row(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("http://127.0.0.1:9/list", mode="http")
+    artifacts.save_text(
+        job["id"],
+        "raw.html",
+        """
+        <html><body>
+          <div class="card"><h3>Alpha</h3></div>
+          <div class="card"><h3>Beta</h3></div>
+        </body></html>
+        """,
+    )
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.post(
+        "/api/v1/lab/test",
+        json={
+            "job_id": job["id"],
+            "selectors": [{"name": "title", "selector": "h3", "type": "css"}],
+            "item_selector": ".card",
+            "item_selector_type": "css",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["item_selector"] == ".card"
+    assert body["item_count"] == 2
+    assert [item["row_index"] for item in body["items"]] == [0, 1]
+    assert [item["fields"]["title"]["value"] for item in body["items"]] == ["Alpha", "Beta"]
+    assert body["fields"]["title"]["value"] == "Alpha"
+
+
+def test_html_job_detail_repeating_and_profile_lab_item_selector_inputs(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+
+    single_job = store.create_job("http://127.0.0.1:9/single", mode="http")
+    store.save_extraction_results(
+        single_job["id"],
+        None,
+        {"title": {"value": "Single Record Title", "match_mode": "direct", "similarity": 1.0}},
+    )
+    artifacts.save_text(single_job["id"], "raw.html", "<html><body><h1>Single</h1></body></html>")
+
+    multi_job = store.create_job("http://127.0.0.1:9/multi", mode="http")
+    store.save_extraction_records(
+        multi_job["id"],
+        None,
+        [
+            {"title": {"value": "First Item", "match_mode": "direct", "similarity": 1.0}},
+            {"title": {"value": "Second Item", "match_mode": "direct", "similarity": 1.0}},
+        ],
+    )
+    artifacts.save_text(multi_job["id"], "raw.html", "<html><body><div>Multi</div></body></html>")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    single_page = client.get(f"/jobs/{single_job['id']}")
+    assert single_page.status_code == 200
+    assert "Single Record Title" in single_page.text
+    assert "Extracted Fields" in single_page.text
+
+    multi_page = client.get(f"/jobs/{multi_job['id']}")
+    assert multi_page.status_code == 200
+    assert "First Item" in multi_page.text
+    assert "Second Item" in multi_page.text
+
+    profiles_page = client.get("/profiles")
+    assert profiles_page.status_code == 200
+    assert 'name="item_selector"' in profiles_page.text
+
+    lab_page = client.get(f"/lab?job_id={single_job['id']}")
+    assert lab_page.status_code == 200
+    assert 'name="item_selector"' in lab_page.text

@@ -48,6 +48,29 @@
 
 {% if fields %}
 <div class="bg-panel border border-line rounded-lg p-5 mb-5">
+  {% if items and items|length > 1 %}
+  <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-3">Extracted Rows ({{ items|length }})</h2>
+  <table class="w-full text-sm">
+    <thead class="text-xs text-slate-400 border-b border-line">
+      <tr>
+        <th class="text-left py-2">Row</th>
+        {% for name in fields.keys() %}
+        <th class="text-left py-2 font-mono">{{ name }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-line">
+      {% for item in items %}
+      <tr>
+        <td class="py-2 font-mono text-xs text-slate-400">{{ item.row_index }}</td>
+        {% for name in fields.keys() %}
+        <td class="py-2 text-xs text-white">{{ item.fields.get(name, {}).get("value") or "—" }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
   <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-3">Extracted Fields</h2>
   <table class="w-full text-sm">
     <thead class="text-xs text-slate-400 border-b border-line">
@@ -74,6 +97,7 @@
       {% endfor %}
     </tbody>
   </table>
+  {% endif %}
 </div>
 {% endif %}
 

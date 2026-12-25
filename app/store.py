@@ -480,16 +480,31 @@ class SqliteJobStore:
         description: str,
         target_url_pattern: str,
         selectors: list[dict[str, Any]],
+        item_selector: str | None = None,
+        item_selector_type: str = "css",
     ) -> dict[str, Any]:
         profile_id = _new_id("prof")
         now = _utc_now()
         with self._write_tx() as conn:
             conn.execute(
                 """
-                INSERT INTO profiles (id, name, description, target_url_pattern, selectors_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO profiles (
+                    id, name, description, target_url_pattern, selectors_json,
+                    item_selector, item_selector_type, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (profile_id, name, description, target_url_pattern, json.dumps(selectors), now, now),
+                (
+                    profile_id,
+                    name,
+                    description,
+                    target_url_pattern,
+                    json.dumps(selectors),
+                    item_selector,
+                    item_selector_type,
+                    now,
+                    now,
+                ),
             )
             row = conn.execute("SELECT * FROM profiles WHERE id = ?", (profile_id,)).fetchone()
             return self._deserialize_profile(row)
@@ -501,16 +516,28 @@ class SqliteJobStore:
         description: str,
         target_url_pattern: str,
         selectors: list[dict[str, Any]],
+        item_selector: str | None = None,
+        item_selector_type: str = "css",
     ) -> dict[str, Any] | None:
         now = _utc_now()
         with self._write_tx() as conn:
             cur = conn.execute(
                 """
                 UPDATE profiles
-                SET name = ?, description = ?, target_url_pattern = ?, selectors_json = ?, updated_at = ?
+                SET name = ?, description = ?, target_url_pattern = ?, selectors_json = ?,
+                    item_selector = ?, item_selector_type = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (name, description, target_url_pattern, json.dumps(selectors), now, profile_id),
+                (
+                    name,
+                    description,
+                    target_url_pattern,
+                    json.dumps(selectors),
+                    item_selector,
+                    item_selector_type,
+                    now,
+                    profile_id,
+                ),
             )
             if cur.rowcount == 0:
                 return None

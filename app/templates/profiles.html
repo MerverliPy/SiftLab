@@ -4,9 +4,27 @@
 <div class="flex items-center justify-between mb-4">
   <div>
     <h1 class="text-lg font-semibold text-white">Extraction Profiles</h1>
-    <p class="text-xs text-slate-400">Single-record flat profiles in v0.1.0. Repeating list containers (<code>item_selector</code>) arrive in v0.2.0.</p>
+    <p class="text-xs text-slate-400">Single-record flat profiles or repeating list containers via <code>item_selector</code>.</p>
   </div>
   <a href="/lab" class="px-3 py-1.5 rounded-md bg-accent text-slate-950 text-xs font-semibold">New in Selector Lab</a>
+</div>
+
+<div class="bg-panel border border-line rounded-lg p-5 mb-5">
+  <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-3">Create Profile</h2>
+  <form id="profile-form" onsubmit="createProfile(event)" class="grid md:grid-cols-3 gap-3">
+    <input name="name" required placeholder="Profile name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="target_url_pattern" placeholder="Target URL hint" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="description" placeholder="Description" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="item_selector" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <select name="item_selector_type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+      <option value="css">css</option>
+      <option value="xpath">xpath</option>
+    </select>
+    <input name="selectors" placeholder='Selectors JSON e.g. [{"name":"title","selector":"h1"}]' class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <div class="md:col-span-3">
+      <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">Save Profile</button>
+    </div>
+  </form>
 </div>
 
 <div class="bg-panel border border-line rounded-lg overflow-hidden">
@@ -15,6 +33,7 @@
       <tr>
         <th class="text-left px-4 py-2.5">Name</th>
         <th class="text-left px-4 py-2.5">Target URL Hint</th>
+        <th class="text-left px-4 py-2.5">Item Selector</th>
         <th class="text-left px-4 py-2.5">Fields</th>
         <th class="text-left px-4 py-2.5">Updated</th>
       </tr>
@@ -24,13 +43,44 @@
       <tr>
         <td class="px-4 py-2.5 font-medium text-white">{{ p.name }}</td>
         <td class="px-4 py-2.5 font-mono text-xs text-slate-400">{{ p.target_url_pattern or "—" }}</td>
+        <td class="px-4 py-2.5 font-mono text-xs text-slate-300">{{ p.item_selector or "—" }}{% if p.item_selector %} <span class="text-slate-500">({{ p.item_selector_type }})</span>{% endif %}</td>
         <td class="px-4 py-2.5 text-xs text-slate-300">{{ p.selectors|length }}</td>
         <td class="px-4 py-2.5 text-xs font-mono text-slate-400">{{ p.updated_at[:19] }}</td>
       </tr>
       {% else %}
-      <tr><td colspan="4" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
+      <tr><td colspan="5" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
       {% endfor %}
     </tbody>
   </table>
 </div>
+<script>
+  async function createProfile(ev) {
+    ev.preventDefault();
+    const f = ev.target.elements;
+    let selectors = [];
+    try {
+      selectors = f.selectors.value.trim() ? JSON.parse(f.selectors.value) : [];
+    } catch (e) {
+      alert('Invalid selectors JSON: ' + e);
+      return;
+    }
+    const res = await fetch('/api/v1/profiles', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        name: f.name.value.trim(),
+        description: f.description.value.trim(),
+        target_url_pattern: f.target_url_pattern.value.trim(),
+        selectors,
+        item_selector: f.item_selector.value.trim() || null,
+        item_selector_type: f.item_selector_type.value
+      })
+    });
+    if (res.ok) {
+      location.reload();
+    } else {
+      alert((await res.json()).detail || 'Failed to create profile');
+    }
+  }
+</script>
 {% endblock %}

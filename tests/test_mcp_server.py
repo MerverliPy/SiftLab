@@ -1,0 +1,642 @@
+"""Tests for the thin stdio JSON-RPC 2.0 MCP adapter."""
+
+from __future__ import annotations
+
+import io
+import json
+from typing import Any, Callable
+
+import httpx
+import pytest
+
+from mcp_server.server import SiftLabMcpServer, create_client
+
+BASE_URL = "https://siftlab.example.test"
+API_KEY = "sfl_test_key_123"
+EXPECTED_TOOLS = {
+    "siftlab_scrape",
+    "siftlab_get_job",
+    "siftlab_get_artifact",
+    "siftlab_list_profiles",
+    "siftlab_get_profile",
+    "siftlab_save_profile",
+}
+
+
+def _make_server(
+    handler,
+    *,
+    sleep=None,
+    monotonic=None,
+) -> SiftLabMcpServer:
+    client = httpx.Client(
+        base_url=BASE_URL,
+        headers={"Authorization": f"Bearer {API_KEY}"},
+        transport=httpx.MockTransport(handler),
+    )
+    kwargs: dict[str, Any] = {}
+    if sleep is not None:
+        kwargs["sleep"] = sleep
+    if monotonic is not None:
+        kwargs["monotonic"] = monotonic
+    return SiftLabMcpServer(client, **kwargs)
+
+
+def _make_fake_clock() -> tuple[
+    list[float], Callable[[float], None], Callable[[], float]
+]:
+    sleeps: list[float] = []
+    now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    return sleeps, fake_sleep, lambda: now[0]
+
+
+def _call_tool(
+    server: SiftLabMcpServer,
+    name: str,
+    arguments: dict[str, Any] | None = None,
+    request_id: int = 1,
+) -> dict[str, Any]:
+    response = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        }
+    )
+    assert response is not None
+    return response
+
+
+def _tool_payload(response: dict[str, Any]) -> Any:
+    result = response["result"]
+    assert result["isError"] is False
+    return json.loads(result["content"][0]["text"])
+
+
+def test_jsonrpc_handshake_and_tools_list():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500, json={"detail": "unexpected"})
+
+    server = _make_server(handler)
+
+    init = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1.0"},
+            },
+        }
+    )
+    assert init is not None
+    assert init["jsonrpc"] == "2.0"
+    assert init["id"] == 1
+    result = init["result"]
+    assert result["protocolVersion"] == "2024-11-05"
+    assert "tools" in result["capabilities"]
+    assert result["serverInfo"]["name"] == "siftlab"
+
+    note = server.handle_message(
+        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    )
+    assert note is None
+
+    listed = server.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    )
+    assert listed is not None
+    tools = listed["result"]["tools"]
+    assert {tool["name"] for tool in tools} == EXPECTED_TOOLS
+    for tool in tools:
+        assert tool["description"]
+        assert tool["inputSchema"]["type"] == "object"
+    assert requests == []
+
+
+def test_scrape_creates_job_polls_with_bounded_backoff_and_returns_preview():
+    requests: list[httpx.Request] = []
+    sleeps, fake_sleep, fake_monotonic = _make_fake_clock()
+    poll_count = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            return httpx.Response(
+                201,
+                json={
+                    "id": "job_1",
+                    "status": "queued",
+                    "url": "https://example.com/page",
+                    "mode": "auto",
+                    "profile_id": None,
+                },
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/jobs/job_1":
+            statuses = ["running", "running", "running", "completed"]
+            status = statuses[min(poll_count[0], len(statuses) - 1)]
+            poll_count[0] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": "job_1",
+                    "status": status,
+                    "url": "https://example.com/page",
+                    "mode": "auto",
+                    "tier_used": "http" if status == "completed" else None,
+                    "http_status": 200 if status == "completed" else None,
+                    "error_summary": None,
+                    "fields": {
+                        "title": {
+                            "value": "Hello",
+                            "match_mode": "direct",
+                            "similarity": 1.0,
+                        }
+                    },
+                    "items": [
+                        {
+                            "row_index": 0,
+                            "fields": {
+                                "title": {
+                                    "value": "Hello",
+                                    "match_mode": "direct",
+                                    "similarity": 1.0,
+                                }
+                            },
+                        }
+                    ],
+                    "attempts": [],
+                },
+            )
+        if (
+            request.method == "GET"
+            and request.url.path == "/api/v1/jobs/job_1/artifacts/markdown"
+        ):
+            assert int(request.url.params["max_bytes"]) > 0
+            assert request.url.params["offset"] == "0"
+            return httpx.Response(
+                200,
+                text="# Hello\n\nBody",
+                headers={
+                    "X-SiftLab-Truncated": "true",
+                    "X-SiftLab-Total-Bytes": "9999",
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    server = _make_server(
+        handler, sleep=fake_sleep, monotonic=fake_monotonic
+    )
+    response = _call_tool(
+        server,
+        "siftlab_scrape",
+        {"url": "https://example.com/page"},
+    )
+    payload = _tool_payload(response)
+
+    post_request = requests[0]
+    assert post_request.method == "POST"
+    assert post_request.url.path == "/api/v1/jobs"
+    assert json.loads(post_request.content.decode()) == {
+        "url": "https://example.com/page",
+        "mode": "auto",
+    }
+    assert sleeps == [0.5, 1.0, 2.0]
+    assert poll_count[0] == 4
+    assert payload["job_id"] == "job_1"
+    assert payload["status"] == "completed"
+    assert payload["fields"]["title"]["value"] == "Hello"
+    assert payload["items"][0]["row_index"] == 0
+    assert payload["markdown_preview"] == "# Hello\n\nBody"
+    assert payload["markdown_truncated"] is True
+    assert payload["markdown_total_bytes"] == 9999
+
+
+def test_scrape_forwards_optional_mode_profile_and_selector():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "job_2", "status": "queued"})
+        if request.url.path == "/api/v1/jobs/job_2":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "job_2",
+                    "status": "failed",
+                    "url": "https://example.com/list",
+                    "mode": "dynamic",
+                    "error_summary": "blocked",
+                    "fields": {},
+                    "items": [],
+                    "attempts": [],
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_scrape",
+        {
+            "url": "https://example.com/list",
+            "mode": "dynamic",
+            "profile_id": "prof_9",
+            "wait_for_selector": ".results",
+        },
+    )
+    payload = _tool_payload(response)
+    assert json.loads(requests[0].content.decode()) == {
+        "url": "https://example.com/list",
+        "mode": "dynamic",
+        "profile_id": "prof_9",
+        "wait_for_selector": ".results",
+    }
+    assert payload["status"] == "failed"
+    assert payload["error_summary"] == "blocked"
+
+
+def test_scrape_poll_timeout_returns_clean_tool_error_with_job_context():
+    sleeps, fake_sleep, fake_monotonic = _make_fake_clock()
+    get_count = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "job_slow", "status": "queued"})
+        get_count[0] += 1
+        return httpx.Response(
+            200,
+            json={
+                "id": "job_slow",
+                "status": "running",
+                "url": "https://example.com/slow",
+                "mode": "auto",
+                "fields": {},
+                "items": [],
+                "attempts": [],
+            },
+        )
+
+    server = _make_server(
+        handler, sleep=fake_sleep, monotonic=fake_monotonic
+    )
+    response = _call_tool(
+        server,
+        "siftlab_scrape",
+        {"url": "https://example.com/slow", "poll_timeout_s": 1.5},
+    )
+    result = response["result"]
+    assert result["isError"] is True
+    assert "timed out" in result["detail"].lower()
+    assert result["timed_out"] is True
+    assert result["job"]["job_id"] == "job_slow"
+    assert result["job"]["status"] == "running"
+    assert sleeps == [0.5, 1.0]
+    assert get_count[0] == 2
+
+
+def test_get_job_returns_status_trace_and_extracted_data():
+    requests: list[httpx.Request] = []
+    job = {
+        "id": "job_42",
+        "status": "failed",
+        "url": "https://example.com/job",
+        "mode": "auto",
+        "error_summary": "boom",
+        "attempts": [{"attempt_num": 1, "tier": "http", "status_code": 500}],
+        "fields": {"title": {"value": "X", "match_mode": "direct", "similarity": 1.0}},
+        "items": [
+            {
+                "row_index": 0,
+                "fields": {
+                    "title": {"value": "X", "match_mode": "direct", "similarity": 1.0}
+                },
+            }
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/jobs/job_42"
+        assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+        return httpx.Response(200, json=job)
+
+    server = _make_server(handler)
+    payload = _tool_payload(_call_tool(server, "siftlab_get_job", {"job_id": "job_42"}))
+    assert payload == job
+    assert len(requests) == 1
+
+
+def test_get_artifact_defaults_to_32768_bytes_and_surfaces_truncation_headers():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+        if request.url.path == "/api/v1/jobs/job_1/artifacts/markdown":
+            assert request.url.params["max_bytes"] == "32768"
+            assert request.url.params["offset"] == "0"
+            return httpx.Response(
+                200,
+                text="first chunk",
+                headers={
+                    "X-SiftLab-Truncated": "true",
+                    "X-SiftLab-Total-Bytes": "99999",
+                },
+            )
+        if request.url.path == "/api/v1/jobs/job_1/artifacts/html":
+            assert request.url.params["max_bytes"] == "128"
+            assert request.url.params["offset"] == "64"
+            return httpx.Response(
+                200,
+                text="<html>",
+                headers={
+                    "X-SiftLab-Truncated": "false",
+                    "X-SiftLab-Total-Bytes": "71",
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    server = _make_server(handler)
+
+    default_payload = _tool_payload(
+        _call_tool(server, "siftlab_get_artifact", {"job_id": "job_1"})
+    )
+    assert default_payload == {
+        "job_id": "job_1",
+        "artifact": "markdown",
+        "offset": 0,
+        "max_bytes": 32768,
+        "text": "first chunk",
+        "truncated": True,
+        "total_bytes": 99999,
+    }
+
+    explicit_payload = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_get_artifact",
+            {
+                "job_id": "job_1",
+                "artifact": "html",
+                "max_bytes": 128,
+                "offset": 64,
+            },
+        )
+    )
+    assert explicit_payload["artifact"] == "html"
+    assert explicit_payload["offset"] == 64
+    assert explicit_payload["max_bytes"] == 128
+    assert explicit_payload["truncated"] is False
+    assert explicit_payload["total_bytes"] == 71
+    assert len(requests) == 2
+
+
+def test_profile_read_and_save_create_and_patch():
+    requests: list[httpx.Request] = []
+    selectors = [
+        {
+            "name": "title",
+            "selector": "h3",
+            "type": "css",
+            "adaptive": True,
+            "required": False,
+        }
+    ]
+    stored_profile = {
+        "id": "prof_1",
+        "name": "listing",
+        "description": "",
+        "target_url_pattern": "",
+        "selectors": selectors,
+        "item_selector": ".card",
+        "item_selector_type": "css",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.headers["Authorization"] == f"Bearer {API_KEY}"
+        if request.method == "GET" and request.url.path == "/api/v1/profiles":
+            return httpx.Response(200, json=[stored_profile])
+        if request.method == "GET" and request.url.path == "/api/v1/profiles/prof_1":
+            return httpx.Response(200, json=stored_profile)
+        if request.method == "POST" and request.url.path == "/api/v1/profiles":
+            return httpx.Response(201, json=stored_profile)
+        if request.method == "PATCH" and request.url.path == "/api/v1/profiles/prof_1":
+            return httpx.Response(200, json=stored_profile)
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    server = _make_server(handler)
+
+    listed = _tool_payload(_call_tool(server, "siftlab_list_profiles"))
+    assert listed == [stored_profile]
+
+    fetched = _tool_payload(
+        _call_tool(server, "siftlab_get_profile", {"profile_id": "prof_1"})
+    )
+    assert fetched == stored_profile
+
+    created = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_save_profile",
+            {
+                "name": "listing",
+                "selectors": selectors,
+                "item_selector": ".card",
+            },
+        )
+    )
+    assert created == stored_profile
+    post_request = requests[2]
+    assert post_request.method == "POST"
+    assert json.loads(post_request.content.decode()) == {
+        "name": "listing",
+        "selectors": selectors,
+        "item_selector": ".card",
+        "item_selector_type": "css",
+    }
+
+    updated = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_save_profile",
+            {
+                "name": "listing",
+                "selectors": selectors,
+                "item_selector": ".card",
+                "item_selector_type": "xpath",
+                "profile_id": "prof_1",
+            },
+        )
+    )
+    assert updated == stored_profile
+    patch_request = requests[3]
+    assert patch_request.method == "PATCH"
+    assert patch_request.url.path == "/api/v1/profiles/prof_1"
+    assert json.loads(patch_request.content.decode()) == {
+        "name": "listing",
+        "selectors": selectors,
+        "item_selector": ".card",
+        "item_selector_type": "xpath",
+    }
+
+    omitted = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_save_profile",
+            {
+                "name": "listing",
+                "selectors": selectors,
+                "profile_id": "prof_1",
+            },
+        )
+    )
+    assert omitted == stored_profile
+    omitted_request = requests[4]
+    assert omitted_request.method == "PATCH"
+    assert json.loads(omitted_request.content.decode()) == {
+        "name": "listing",
+        "selectors": selectors,
+    }
+
+    cleared = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_save_profile",
+            {
+                "name": "listing",
+                "selectors": selectors,
+                "item_selector": None,
+                "profile_id": "prof_1",
+            },
+        )
+    )
+    assert cleared == stored_profile
+    cleared_request = requests[5]
+    assert cleared_request.method == "PATCH"
+    assert json.loads(cleared_request.content.decode()) == {
+        "name": "listing",
+        "selectors": selectors,
+        "item_selector": None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status_code", "detail"),
+    [
+        (401, "Invalid or revoked API key"),
+        (403, "Missing required scope: jobs:write"),
+        (429, "Per-key queued job limit exceeded"),
+    ],
+)
+def test_auth_and_rate_limit_errors_pass_through_as_tool_errors(
+    status_code: int, detail: str
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, json={"detail": detail})
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_scrape",
+        {"url": "https://example.com/page"},
+    )
+    assert "error" not in response
+    result = response["result"]
+    assert result["isError"] is True
+    assert result["status"] == status_code
+    assert result["detail"] == detail
+    text = result["content"][0]["text"]
+    assert str(status_code) in text
+    assert detail in text
+
+
+def test_stdio_loop_keeps_stdout_json_only_and_logs_to_stderr():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"detail": "Invalid or revoked API key"})
+
+    server = _make_server(handler)
+    lines = [
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {},
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        "this is not valid json",
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "siftlab_get_job",
+                    "arguments": {"job_id": "job_x"},
+                },
+            }
+        ),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+    ]
+    stdin = io.StringIO("\n".join(lines) + "\n")
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    server.run(stdin, stdout, stderr)
+
+    stderr_text = stderr.getvalue()
+    assert stderr_text.strip()
+    assert "parse error" in stderr_text.lower()
+
+    stdout_text = stdout.getvalue()
+    output_lines = [line for line in stdout_text.splitlines() if line]
+    assert len(output_lines) == 4
+    assert "[siftlab-mcp]" not in stdout_text
+    decoded = [json.loads(line) for line in output_lines]
+    assert [message.get("id") for message in decoded] == [1, None, 2, 3]
+    for message in decoded:
+        assert message["jsonrpc"] == "2.0"
+    parse_error = decoded[1]
+    assert parse_error["error"]["code"] == -32700
+    tool_error = decoded[2]["result"]
+    assert tool_error["isError"] is True
+    assert tool_error["status"] == 401
+    assert decoded[3]["result"]["tools"]
+
+
+def test_create_client_sets_base_url_and_bearer_authorization():
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["authorization"] = request.headers.get("Authorization", "")
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json=[])
+
+    with create_client(
+        BASE_URL + "/",
+        API_KEY,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        response = client.get("/api/v1/profiles")
+        assert response.status_code == 200
+
+    assert seen["authorization"] == f"Bearer {API_KEY}"
+    assert seen["url"] == f"{BASE_URL}/api/v1/profiles"

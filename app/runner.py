@@ -15,7 +15,7 @@ from app.browser_client import BrowserWorkerBusyError, BrowserWorkerUnavailableE
 from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
-from app.parser import extract_fields, html_to_markdown, render_csv, render_json
+from app.parser import extract_records, html_to_markdown, render_csv, render_json
 from app.ssrf_proxy import SSRFBlockedError, async_validate_and_pin_host
 from app.store import SqliteJobStore
 
@@ -33,21 +33,28 @@ def _parse_and_export_sync(
     selectors: list[dict[str, Any]],
     profile_key: str,
     adaptive_dir_str: str,
+    item_selector: str | None = None,
+    item_selector_type: str = "css",
+    max_items: int = 500,
 ) -> dict[str, Any]:
     """CPU-bound parsing/matching/Markdown work executed in ProcessPoolExecutor."""
     from pathlib import Path
 
-    fields = (
-        extract_fields(
+    records = (
+        extract_records(
             html=html,
             selectors=selectors,
+            item_selector=item_selector,
+            item_selector_type=item_selector_type,
+            max_items=max_items,
             profile_key=profile_key,
             adaptive_dir=Path(adaptive_dir_str),
             auto_save=True,
         )
         if selectors
-        else {}
+        else []
     )
+    fields = records[0] if records else {}
     markdown = html_to_markdown(html)
     json_text = render_json(
         job_id=job_id,
@@ -59,17 +66,33 @@ def _parse_and_export_sync(
         duration_ms=duration_ms,
         escalation_trace=escalation_trace,
         fields=fields,
+        records=records,
+        item_selector=item_selector,
     )
-    csv_text = render_csv(job_id=job_id, url=url, tier_used=tier_used, fields=fields)
+    csv_text = render_csv(
+        job_id=job_id,
+        url=url,
+        tier_used=tier_used,
+        fields=fields,
+        records=records,
+        item_selector=item_selector,
+    )
     return {
         "fields": fields,
+        "records": records,
         "markdown": markdown,
         "json_text": json_text,
         "csv_text": csv_text,
     }
 
 
-async def _fetch_tier1_http(url: str, proxy_url: str | None, allow_private: bool, timeout_s: float) -> dict[str, Any]:
+async def _fetch_tier1_http(
+    url: str,
+    proxy_url: str | None,
+    allow_private: bool,
+    timeout_s: float,
+    max_bytes: int = 10_485_760,
+) -> dict[str, Any]:
     """Tier 1 fast HTTP/TLS fetch routed through SSRF egress proxy."""
     t0 = time.monotonic()
     await async_validate_and_pin_host(url, allow_private=allow_private)
@@ -89,14 +112,27 @@ async def _fetch_tier1_http(url: str, proxy_url: str | None, allow_private: bool
                 "Accept-Language": "en-US,en;q=0.9",
             },
         ) as client:
-            resp = await client.get(url)
-            return {
-                "ok": True,
-                "status_code": resp.status_code,
-                "final_url": str(resp.url),
-                "html": resp.text,
-                "duration_ms": int((time.monotonic() - t0) * 1000),
-            }
+            async with client.stream("GET", url) as resp:
+                body = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(body) + len(chunk) > max_bytes:
+                        return {
+                            "ok": False,
+                            "status_code": resp.status_code,
+                            "final_url": str(resp.url),
+                            "html": "",
+                            "duration_ms": int((time.monotonic() - t0) * 1000),
+                            "error": "Response exceeded max_http_response_bytes",
+                        }
+                    body.extend(chunk)
+                encoding = getattr(resp, "encoding", None) or "utf-8"
+                return {
+                    "ok": True,
+                    "status_code": resp.status_code,
+                    "final_url": str(resp.url),
+                    "html": body.decode(encoding, errors="replace"),
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                }
     except Exception as exc:
         return {
             "ok": False,
@@ -162,6 +198,16 @@ class JobRunner:
                     self.artifacts.sweep_expired(self.settings.artifact_retention_days)
                     self._last_sweep = now
 
+                for done_task in [t for t in self._active_tasks if t.done()]:
+                    self._active_tasks.discard(done_task)
+
+                max_in_flight = (
+                    self.settings.http_concurrency + self.settings.browser_concurrency
+                )
+                if len(self._active_tasks) >= max_in_flight:
+                    await asyncio.sleep(self.settings.poll_interval_s)
+                    continue
+
                 job = self.store.claim_next_job(
                     self.worker_id, lease_seconds=self.settings.lease_duration_s
                 )
@@ -188,6 +234,10 @@ class JobRunner:
         profile = self.store.get_profile(job["profile_id"]) if job.get("profile_id") else None
         selectors = profile["selectors"] if profile else []
         profile_key = profile["id"] if profile else f"job_{job_id}"
+        item_selector = profile.get("item_selector") if profile else None
+        item_selector_type = (
+            (profile.get("item_selector_type") or "css") if profile else "css"
+        )
 
         tiers = ["http"] if mode == "auto" else [mode]
         trace: list[dict[str, Any]] = []
@@ -220,6 +270,7 @@ class JobRunner:
                             proxy_url=self.proxy_url,
                             allow_private=self.settings.allow_private_networks,
                             timeout_s=min(25.0, self.settings.worker_hard_deadline_s),
+                            max_bytes=self.settings.max_http_response_bytes,
                         )
                 else:
                     await async_validate_and_pin_host(url, allow_private=self.settings.allow_private_networks)
@@ -293,7 +344,11 @@ class JobRunner:
                 trace.append(entry)
                 self.store.record_attempt(job_id, entry)
                 error_summary = res.get("error") or "fetch_error"
-                if mode == "auto" and tier == "http":
+                if (
+                    mode == "auto"
+                    and tier == "http"
+                    and error_summary != "Response exceeded max_http_response_bytes"
+                ):
                     tiers.append("dynamic")
                     continue
                 final_state = "failed"
@@ -352,6 +407,9 @@ class JobRunner:
                     selectors,
                     profile_key,
                     str(self.settings.adaptive_dir),
+                    item_selector,
+                    item_selector_type,
+                    self.settings.max_extract_items,
                 )
             else:
                 parsed = _parse_and_export_sync(
@@ -367,12 +425,19 @@ class JobRunner:
                     selectors,
                     profile_key,
                     str(self.settings.adaptive_dir),
+                    item_selector,
+                    item_selector_type,
+                    self.settings.max_extract_items,
                 )
             self.artifacts.save_text(job_id, "content.md", parsed["markdown"])
             self.artifacts.save_text(job_id, "result.json", parsed["json_text"])
             self.artifacts.save_text(job_id, "result.csv", parsed["csv_text"])
-            if parsed["fields"]:
-                self.store.save_extraction_results(job_id, profile["id"] if profile else None, parsed["fields"])
+            if parsed.get("records"):
+                self.store.save_extraction_records(
+                    job_id,
+                    profile["id"] if profile else None,
+                    parsed["records"],
+                )
 
         self.store.finish_job(
             job_id,

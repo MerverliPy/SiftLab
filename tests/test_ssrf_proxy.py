@@ -9,6 +9,9 @@ import pytest
 from app.ssrf_proxy import (
     SSRFBlockedError,
     SSRFEgressProxy,
+    _pipe,
+    _relay_bidirectional,
+    async_validate_and_pin_host,
     is_ip_blocked,
     validate_and_pin_host,
 )
@@ -127,8 +130,6 @@ async def test_egress_proxy_blocks_http_forward_to_tailscale_ip():
 
 @pytest.mark.asyncio
 async def test_async_validate_and_pin_host_offloads_blocking_dns():
-    from app.ssrf_proxy import async_validate_and_pin_host
-
     def slow_resolver(host: str, port: int) -> list[str]:
         time.sleep(0.2)
         return ["93.184.216.34"]
@@ -156,8 +157,6 @@ async def test_async_validate_and_pin_host_offloads_blocking_dns():
 
 @pytest.mark.asyncio
 async def test_pipe_closes_within_idle_timeout_when_no_data_arrives():
-    from app.ssrf_proxy import _pipe
-
     reader = asyncio.StreamReader()
 
     class _RecordingWriter:
@@ -187,3 +186,72 @@ async def test_pipe_closes_within_idle_timeout_when_no_data_arrives():
 
     assert elapsed < idle_timeout_s + 0.5
     assert recording_writer.closed is True
+
+
+@pytest.mark.asyncio
+async def test_relay_cancels_reverse_pipe_on_timeout_not_on_eof():
+    class _RecordingWriter:
+        def __init__(self) -> None:
+            self.closed = False
+            self.data = bytearray()
+
+        def write(self, data: bytes) -> None:
+            self.data.extend(data)
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            pass
+
+    # 1. Timeout in one direction cancels the active reverse direction immediately.
+    client_r = asyncio.StreamReader()  # idle: never sends data or EOF
+    upstream_r = asyncio.StreamReader()
+    client_w = _RecordingWriter()
+    upstream_w = _RecordingWriter()
+
+    async def keepalive() -> None:
+        while not client_w.closed:
+            upstream_r.feed_data(b".")
+            await asyncio.sleep(0.02)
+
+    ka_task = asyncio.create_task(keepalive())
+    try:
+        start = time.monotonic()
+        await asyncio.wait_for(
+            _relay_bidirectional(client_r, client_w, upstream_r, upstream_w, idle_timeout_s=0.06),
+            timeout=0.5,
+        )
+        elapsed = time.monotonic() - start
+    finally:
+        ka_task.cancel()
+        await asyncio.gather(ka_task, return_exceptions=True)
+
+    assert elapsed < 0.5
+    assert upstream_w.closed is True
+    assert client_w.closed is True
+
+    # 2. Normal EOF from client does NOT cancel reverse direction mid-response.
+    eof_client_r = asyncio.StreamReader()
+    eof_client_r.feed_eof()
+    resp_upstream_r = asyncio.StreamReader()
+    resp_client_w = _RecordingWriter()
+    resp_upstream_w = _RecordingWriter()
+
+    async def delayed_response() -> None:
+        await asyncio.sleep(0.04)
+        resp_upstream_r.feed_data(b"ok")
+        resp_upstream_r.feed_eof()
+
+    resp_task = asyncio.create_task(delayed_response())
+    await asyncio.wait_for(
+        _relay_bidirectional(eof_client_r, resp_client_w, resp_upstream_r, resp_upstream_w, idle_timeout_s=0.5),
+        timeout=0.5,
+    )
+    await resp_task
+    assert bytes(resp_client_w.data) == b"ok"
+    assert resp_client_w.closed is True
+    assert resp_upstream_w.closed is True

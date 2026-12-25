@@ -162,6 +162,8 @@ class SSRFEgressProxy:
             + body
         )
         await writer.drain()
+        writer.close()
+        await writer.wait_closed()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:

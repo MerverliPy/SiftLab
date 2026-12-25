@@ -1,0 +1,392 @@
+"""TDD tests for bounded job claiming, streaming HTTP byte cap, and repeating runner plumbing."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import inspect
+import io
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import app.runner as runner_module
+from app.artifacts import FileArtifactStore
+from app.config import Settings
+from app.runner import JobRunner, _fetch_tier1_http
+from app.store import SqliteJobStore
+
+
+class _FakeBrowserClient:
+    async def health(self) -> dict[str, Any]:
+        return {"status": "online"}
+
+    async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("browser fetch was not expected in this test")
+
+    async def cancel(self, job_id: str) -> bool:
+        return True
+
+
+def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "data_dir": tmp_path,
+        "admin_password": "test-password",
+        "session_secret": "test-secret-key",
+        "internal_worker_token": "test-worker-token",
+        "browser_worker_url": "http://127.0.0.1:65500",
+        "http_concurrency": 2,
+        "browser_concurrency": 1,
+        "app_http_timeout_s": 55.0,
+        "worker_hard_deadline_s": 45.0,
+        "allow_private_networks": False,
+        "ssrf_proxy_port": 0,
+        "artifact_retention_days": 30,
+        "lease_duration_s": 90,
+        "poll_interval_s": 0.02,
+        "process_pool_workers": 1,
+    }
+    values.update(overrides)
+    settings = Settings(**values)
+    settings.ensure_dirs()
+    return settings
+
+
+def _set_profile_item_selector(
+    store: SqliteJobStore,
+    profile_id: str,
+    item_selector: str | None,
+    item_selector_type: str = "css",
+) -> None:
+    conn = sqlite3.connect(store.db_path)
+    try:
+        conn.execute(
+            "UPDATE profiles SET item_selector = ?, item_selector_type = ? WHERE id = ?",
+            (item_selector, item_selector_type, profile_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def test_bounded_job_claiming_never_exceeds_concurrency_slots(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    for i in range(20):
+        store.create_job(f"https://example.com/job-{i}", mode="http")
+
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    started_count = 0
+    peak_active_tasks = 0
+
+    async def fake_execute_job(job: dict[str, Any]) -> None:
+        nonlocal started_count, peak_active_tasks
+        started_count += 1
+        peak_active_tasks = max(peak_active_tasks, len(runner._active_tasks))
+        if started_count >= 3:
+            started.set()
+        await release.wait()
+
+    monkeypatch.setattr(runner, "_execute_job", fake_execute_job)
+
+    await runner.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+
+        assert peak_active_tasks <= 3
+        assert len(runner._active_tasks) <= 3
+
+        jobs = store.list_jobs(limit=100)
+        running = [j for j in jobs if j["status"] == "running"]
+        queued = [j for j in jobs if j["status"] == "queued"]
+        assert len(running) == 3
+        assert len(queued) == 17
+        assert all(j["locked_by"] is None for j in queued)
+        assert all(j["lease_expires_at"] is None for j in queued)
+    finally:
+        release.set()
+        await runner.stop()
+
+
+async def test_fetch_tier1_http_streams_and_aborts_past_max_bytes(monkeypatch):
+    calls: list[tuple[str, str]] = []
+    chunks_yielded: list[int] = []
+    stream_closed: list[bool] = []
+
+    class _FakeStreamResponse:
+        status_code = 200
+        encoding = "utf-8"
+
+        def __init__(self, url: str) -> None:
+            self.url = url
+
+        async def aiter_bytes(self):
+            for i, chunk in enumerate([b"a" * 60, b"b" * 60, b"c" * 60]):
+                chunks_yielded.append(i)
+                yield chunk
+
+    class _FakeStreamContext:
+        def __init__(self, url: str) -> None:
+            self._url = url
+
+        async def __aenter__(self) -> _FakeStreamResponse:
+            return _FakeStreamResponse(self._url)
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            stream_closed.append(True)
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            pass
+
+        def stream(self, method: str, url: str) -> _FakeStreamContext:
+            calls.append((method, url))
+            return _FakeStreamContext(url)
+
+        async def get(self, url: str):
+            raise AssertionError("_fetch_tier1_http must use client.stream('GET', url)")
+
+    async def fake_validate(url: str, allow_private: bool) -> None:
+        return None
+
+    monkeypatch.setattr(runner_module.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(runner_module, "async_validate_and_pin_host", fake_validate)
+
+    result = await _fetch_tier1_http(
+        "https://example.com/large",
+        proxy_url=None,
+        allow_private=False,
+        timeout_s=5.0,
+        max_bytes=100,
+    )
+
+    assert calls == [("GET", "https://example.com/large")]
+    assert result["ok"] is False
+    assert "max_http_response_bytes" in result["error"]
+    assert result["html"] == ""
+    assert chunks_yielded == [0, 1]
+    assert stream_closed == [True]
+
+
+async def test_auto_mode_over_cap_fails_without_escalating(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    job = store.create_job("https://example.com/large", mode="auto")
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "status_code": 200,
+            "final_url": url,
+            "html": "",
+            "duration_ms": 5,
+            "error": "Response exceeded max_http_response_bytes",
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "failed"
+    assert finished["error_summary"] == "Response exceeded max_http_response_bytes"
+
+
+async def test_repeating_item_selector_runner_plumbing_persists_all_rows(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path, max_extract_items=7)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+
+    html = """
+    <html><body>
+      <div class="product-card">
+        <h2 class="name">Alpha</h2>
+        <span class="price">$10.00</span>
+      </div>
+      <div class="product-card">
+        <h2 class="name">Beta</h2>
+        <span class="price">$20.00</span>
+      </div>
+      <div class="product-card">
+        <h2 class="name">Gamma</h2>
+        <span class="price">$30.00</span>
+      </div>
+    </body></html>
+    """
+    selectors = [
+        {"name": "title", "selector": ".name", "type": "css", "adaptive": True},
+        {"name": "price", "selector": ".price", "type": "css", "adaptive": True},
+    ]
+    profile = store.create_profile("products", "Repeating cards", "example.com", selectors)
+    _set_profile_item_selector(store, profile["id"], "//div[@class='product-card']", "xpath")
+    job = store.create_job("https://example.com/products", mode="http", profile_id=profile["id"])
+
+    original_parse = runner_module._parse_and_export_sync
+    parse_signature = inspect.signature(original_parse)
+    captured: dict[str, Any] = {}
+
+    def parse_spy(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        bound = parse_signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        captured.update(bound.arguments)
+        return original_parse(*args, **kwargs)
+
+    fetch_kwargs: dict[str, Any] = {}
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        fetch_kwargs["max_bytes"] = max_bytes
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": html,
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_parse_and_export_sync", parse_spy)
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    assert fetch_kwargs["max_bytes"] == settings.max_http_response_bytes
+    assert captured["item_selector"] == "//div[@class='product-card']"
+    assert captured["item_selector_type"] == "xpath"
+    assert captured["max_items"] == settings.max_extract_items
+
+    stored = store.get_extraction_records(job["id"])
+    assert [row["row_index"] for row in stored] == [0, 1, 2]
+    assert [row["fields"]["title"]["value"] for row in stored] == ["Alpha", "Beta", "Gamma"]
+    assert [row["fields"]["price"]["value"] for row in stored] == ["$10.00", "$20.00", "$30.00"]
+    assert store.get_extraction_results(job["id"])["title"]["value"] == "Alpha"
+
+    csv_text = artifacts.read_text(job["id"], "result.csv")
+    assert csv_text is not None
+    csv_reader = csv.DictReader(io.StringIO(csv_text))
+    csv_rows = list(csv_reader)
+    assert csv_reader.fieldnames == [
+        "job_id",
+        "url",
+        "tier_used",
+        "row_index",
+        "title",
+        "price",
+    ]
+    assert [row["row_index"] for row in csv_rows] == ["0", "1", "2"]
+    assert [row["title"] for row in csv_rows] == ["Alpha", "Beta", "Gamma"]
+
+    json_text = artifacts.read_text(job["id"], "result.json")
+    assert json_text is not None
+    parsed = json.loads(json_text)
+    assert parsed["item_selector"] == "//div[@class='product-card']"
+    assert parsed["item_count"] == 3
+    assert len(parsed["items"]) == 3
+    assert [item["fields"]["title"]["value"] for item in parsed["items"]] == [
+        "Alpha",
+        "Beta",
+        "Gamma",
+    ]
+    assert parsed["fields"] == stored[0]["fields"]
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+
+
+async def test_single_record_profile_keeps_legacy_row_and_exports(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+
+    html = """
+    <html><body>
+      <h1 class="title">Solo Product</h1>
+      <span class="price">$9.99</span>
+    </body></html>
+    """
+    selectors = [
+        {"name": "title", "selector": "h1.title", "type": "css", "adaptive": True},
+        {"name": "price", "selector": ".price", "type": "css", "adaptive": True},
+    ]
+    profile = store.create_profile("solo", "Single record", "example.com", selectors)
+    assert profile["item_selector"] is None
+    job = store.create_job("https://example.com/solo", mode="http", profile_id=profile["id"])
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": html,
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    stored = store.get_extraction_records(job["id"])
+    assert len(stored) == 1
+    assert stored[0]["row_index"] == 0
+    assert stored[0]["fields"]["title"]["value"] == "Solo Product"
+    assert store.get_extraction_results(job["id"])["price"]["value"] == "$9.99"
+
+    csv_text = artifacts.read_text(job["id"], "result.csv")
+    assert csv_text is not None
+    csv_reader = csv.DictReader(io.StringIO(csv_text))
+    csv_rows = list(csv_reader)
+    assert csv_reader.fieldnames == ["job_id", "url", "tier_used", "title", "price"]
+    assert len(csv_rows) == 1
+    assert csv_rows[0]["title"] == "Solo Product"
+
+    json_text = artifacts.read_text(job["id"], "result.json")
+    assert json_text is not None
+    parsed = json.loads(json_text)
+    assert "item_selector" not in parsed
+    assert "item_count" not in parsed
+    assert "items" not in parsed
+    assert parsed["fields"]["title"]["value"] == "Solo Product"
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"

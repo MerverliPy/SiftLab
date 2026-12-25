@@ -16,7 +16,7 @@ from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
 from app.parser import extract_fields, html_to_markdown, render_csv, render_json
-from app.ssrf_proxy import SSRFBlockedError, validate_and_pin_host
+from app.ssrf_proxy import SSRFBlockedError, async_validate_and_pin_host
 from app.store import SqliteJobStore
 
 
@@ -72,7 +72,7 @@ def _parse_and_export_sync(
 async def _fetch_tier1_http(url: str, proxy_url: str | None, allow_private: bool, timeout_s: float) -> dict[str, Any]:
     """Tier 1 fast HTTP/TLS fetch routed through SSRF egress proxy."""
     t0 = time.monotonic()
-    validate_and_pin_host(url, allow_private=allow_private)
+    await async_validate_and_pin_host(url, allow_private=allow_private)
 
     try:
         async with httpx.AsyncClient(
@@ -222,7 +222,7 @@ class JobRunner:
                             timeout_s=min(25.0, self.settings.worker_hard_deadline_s),
                         )
                 else:
-                    validate_and_pin_host(url, allow_private=self.settings.allow_private_networks)
+                    await async_validate_and_pin_host(url, allow_private=self.settings.allow_private_networks)
                     async with self._browser_sem:
                         res = await self.browser_client.fetch(
                             job_id=job_id,

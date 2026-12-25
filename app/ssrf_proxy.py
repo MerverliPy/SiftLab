@@ -114,10 +114,31 @@ def validate_and_pin_host(
     return PinnedTarget(scheme=scheme, host=host, port=port, pinned_ip=resolved_sorted[0])
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def async_validate_and_pin_host(
+    url_or_host: str,
+    allow_private: bool = False,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> PinnedTarget:
+    """Offload blocking DNS resolution and pinning to a worker thread."""
+    return await asyncio.to_thread(
+        validate_and_pin_host,
+        url_or_host,
+        allow_private=allow_private,
+        resolver=resolver,
+    )
+
+
+async def _pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    idle_timeout_s: float = 60.0,
+) -> None:
     try:
         while True:
-            chunk = await reader.read(65536)
+            try:
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout_s)
+            except asyncio.TimeoutError:
+                break
             if not chunk:
                 break
             writer.write(chunk)
@@ -135,11 +156,18 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
 class SSRFEgressProxy:
     """Lightweight async HTTP & CONNECT proxy enforcing connect-time IP pinning."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 8899, allow_private: bool = False) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8899,
+        allow_private: bool = False,
+        idle_timeout_s: float = 60.0,
+    ) -> None:
         self.host = host
         self._requested_port = port
         self.port = port
         self.allow_private = allow_private
+        self.idle_timeout_s = idle_timeout_s
         self._server: asyncio.AbstractServer | None = None
 
     async def start(self) -> None:
@@ -187,7 +215,7 @@ class SSRFEgressProxy:
                 headers.append(line)
 
             try:
-                pinned = validate_and_pin_host(target, allow_private=self.allow_private)
+                pinned = await async_validate_and_pin_host(target, allow_private=self.allow_private)
             except SSRFBlockedError as exc:
                 await self._send_error(writer, 403, f"SSRF Blocked: {exc}")
                 return
@@ -204,7 +232,10 @@ class SSRFEgressProxy:
             if method.upper() == "CONNECT":
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
-                await asyncio.gather(_pipe(reader, upstream_w), _pipe(upstream_r, writer))
+                await asyncio.gather(
+                    _pipe(reader, upstream_w, idle_timeout_s=self.idle_timeout_s),
+                    _pipe(upstream_r, writer, idle_timeout_s=self.idle_timeout_s),
+                )
                 return
 
             # Plain HTTP proxy forward using origin-form path
@@ -218,7 +249,10 @@ class SSRFEgressProxy:
                     upstream_w.write(hdr)
             upstream_w.write(b"\r\n")
             await upstream_w.drain()
-            await asyncio.gather(_pipe(reader, upstream_w), _pipe(upstream_r, writer))
+            await asyncio.gather(
+                _pipe(reader, upstream_w, idle_timeout_s=self.idle_timeout_s),
+                _pipe(upstream_r, writer, idle_timeout_s=self.idle_timeout_s),
+            )
         except Exception:
             try:
                 writer.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import pytest
 
 from app.ssrf_proxy import (
@@ -122,3 +123,67 @@ async def test_egress_proxy_blocks_http_forward_to_tailscale_ip():
         assert b"403" in response
     finally:
         await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_async_validate_and_pin_host_offloads_blocking_dns():
+    from app.ssrf_proxy import async_validate_and_pin_host
+
+    def slow_resolver(host: str, port: int) -> list[str]:
+        time.sleep(0.2)
+        return ["93.184.216.34"]
+
+    dns_task = asyncio.create_task(
+        async_validate_and_pin_host(
+            "https://example.com/",
+            allow_private=False,
+            resolver=slow_resolver,
+        )
+    )
+    await asyncio.sleep(0)  # Allow DNS task to begin before measuring the tick.
+
+    tick_start = time.monotonic()
+    await asyncio.sleep(0.01)
+    tick_elapsed = time.monotonic() - tick_start
+
+    assert tick_elapsed < 0.15, f"event loop tick was blocked for {tick_elapsed:.3f}s"
+    assert not dns_task.done(), "blocking resolver ran on the event loop thread"
+
+    pinned = await dns_task
+    assert pinned.pinned_ip == "93.184.216.34"
+    assert pinned.host == "example.com"
+
+
+@pytest.mark.asyncio
+async def test_pipe_closes_within_idle_timeout_when_no_data_arrives():
+    from app.ssrf_proxy import _pipe
+
+    reader = asyncio.StreamReader()
+
+    class _RecordingWriter:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            pass
+
+    recording_writer = _RecordingWriter()
+    idle_timeout_s = 0.05
+    start = time.monotonic()
+    await asyncio.wait_for(
+        _pipe(reader, recording_writer, idle_timeout_s=idle_timeout_s),
+        timeout=idle_timeout_s + 0.5,
+    )
+    elapsed = time.monotonic() - start
+
+    assert elapsed < idle_timeout_s + 0.5
+    assert recording_writer.closed is True

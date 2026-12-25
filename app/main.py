@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,7 @@ from app.auth import (
 )
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
-from app.parser import extract_fields
+from app.parser import extract_records
 from app.runner import JobRunner
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
 from app.store import SqliteJobStore
@@ -53,6 +54,17 @@ class ProfileCreateRequest(BaseModel):
     description: str = ""
     target_url_pattern: str = ""
     selectors: list[SelectorSpec] = Field(default_factory=list)
+    item_selector: str | None = Field(default=None, max_length=512)
+    item_selector_type: str = Field(default="css", pattern="^(css|xpath)$")
+
+
+class ProfilePatchRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = None
+    target_url_pattern: str | None = None
+    selectors: list[SelectorSpec] | None = None
+    item_selector: str | None = Field(default=None, max_length=512)
+    item_selector_type: str | None = Field(default=None, pattern="^(css|xpath)$")
 
 
 class LabTestRequest(BaseModel):
@@ -60,6 +72,8 @@ class LabTestRequest(BaseModel):
     selectors: list[SelectorSpec]
     profile_key: str = "lab_preview"
     auto_save: bool = False
+    item_selector: str | None = Field(default=None, max_length=512)
+    item_selector_type: str = Field(default="css", pattern="^(css|xpath)$")
 
 
 def create_app(settings: Settings | None = None, start_background: bool = True) -> FastAPI:
@@ -121,12 +135,22 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return {"role": "admin", "scopes": list(VALID_SCOPES)}
         if authorization and authorization.lower().startswith("bearer "):
             raw_key = authorization.split(" ", 1)[1].strip()
-            rec = store.lookup_api_key(hash_api_key(raw_key))
-            if rec and has_scope(rec["scopes"], required_scope):
-                store.touch_api_key(rec["id"])
-                return {"role": "api_key", "id": rec["id"], "scopes": rec["scopes"]}
-            raise HTTPException(status_code=403, detail=f"Missing required scope: {required_scope}")
-        raise HTTPException(status_code=401, detail="Authentication required")
+            rec = store.lookup_api_key(hash_api_key(raw_key)) if raw_key else None
+            if rec is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid or revoked API key",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if not has_scope(rec["scopes"], required_scope):
+                raise HTTPException(status_code=403, detail=f"Missing required scope: {required_scope}")
+            store.touch_api_key(rec["id"])
+            return {"role": "api_key", "id": rec["id"], "scopes": rec["scopes"]}
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     def scope_dep(scope: str):
         def _dep(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -174,8 +198,18 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         return resp
 
     # --- REST API v1 ---
-    @app.post("/api/v1/jobs", status_code=201, dependencies=[Depends(scope_dep("jobs:write"))])
-    async def api_create_job(body: JobCreateRequest) -> dict[str, Any]:
+    @app.post("/api/v1/jobs", status_code=201)
+    async def api_create_job(
+        body: JobCreateRequest,
+        auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
+    ) -> dict[str, Any]:
+        if auth["role"] == "api_key":
+            active = store.count_active_jobs_for_key(auth["id"])
+            if active >= cfg.max_queued_jobs_per_key:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Per-key queued job limit exceeded",
+                )
         try:
             await async_validate_and_pin_host(body.url, allow_private=cfg.allow_private_networks)
         except SSRFBlockedError as exc:
@@ -185,6 +219,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             mode=body.mode,
             profile_id=body.profile_id,
             wait_for_selector=body.wait_for_selector,
+            created_by_key_id=auth["id"] if auth["role"] == "api_key" else None,
         )
 
     @app.get("/api/v1/jobs", dependencies=[Depends(scope_dep("jobs:read"))])
@@ -198,6 +233,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             raise HTTPException(status_code=404, detail="Job not found")
         job["attempts"] = store.get_attempts(job_id)
         job["fields"] = store.get_extraction_results(job_id)
+        job["items"] = store.get_extraction_records(job_id)
         return job
 
     @app.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(scope_dep("jobs:write"))])
@@ -209,7 +245,14 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         return {"cancelled": True, "job_id": job_id}
 
     @app.get("/api/v1/jobs/{job_id}/artifacts/{artifact_name}", dependencies=[Depends(scope_dep("jobs:read"))])
-    async def api_get_artifact(job_id: str, artifact_name: str) -> Response:
+    async def api_get_artifact(
+        job_id: str,
+        artifact_name: str,
+        max_bytes: int | None = None,
+        offset: int = 0,
+    ) -> Response:
+        if offset < 0 or (max_bytes is not None and max_bytes < 0):
+            raise HTTPException(status_code=400, detail="offset and max_bytes must be non-negative")
         mapping = {
             "html": ("raw.html", "text/html; charset=utf-8"),
             "markdown": ("content.md", "text/markdown; charset=utf-8"),
@@ -222,25 +265,53 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         content = artifacts.read_text(job_id, filename)
         if content is None:
             raise HTTPException(status_code=404, detail="Artifact not found")
-        return PlainTextResponse(content=content, media_type=media_type)
+        raw = content.encode("utf-8")
+        total_bytes = len(raw)
+        end = total_bytes if max_bytes is None else offset + max_bytes
+        chunk = raw[offset:end]
+        truncated = end < total_bytes
+        resp = PlainTextResponse(
+            content=chunk.decode("utf-8", errors="replace"),
+            media_type=media_type,
+        )
+        resp.headers["X-SiftLab-Truncated"] = "true" if truncated else "false"
+        resp.headers["X-SiftLab-Total-Bytes"] = str(total_bytes)
+        return resp
 
     @app.post("/api/v1/lab/test", dependencies=[Depends(scope_dep("jobs:write"))])
     async def api_lab_test(body: LabTestRequest) -> dict[str, Any]:
         html = artifacts.read_text(body.job_id, "raw.html")
         if html is None:
             raise HTTPException(status_code=404, detail="Snapshot raw.html not found for job")
-        results = extract_fields(
+        records = extract_records(
             html=html,
             selectors=[s.model_dump() for s in body.selectors],
+            item_selector=body.item_selector,
+            item_selector_type=body.item_selector_type,
+            max_items=cfg.max_extract_items,
             profile_key=body.profile_key,
             adaptive_dir=cfg.adaptive_dir,
             auto_save=body.auto_save,
         )
-        return {"job_id": body.job_id, "fields": results}
+        items = [{"row_index": idx, "fields": rec} for idx, rec in enumerate(records)]
+        return {
+            "job_id": body.job_id,
+            "fields": records[0] if records else {},
+            "items": items,
+            "item_count": len(items),
+            "item_selector": body.item_selector,
+        }
 
     @app.get("/api/v1/profiles", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_list_profiles() -> list[dict[str, Any]]:
         return store.list_profiles()
+
+    @app.get("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("jobs:read"))])
+    async def api_get_profile(profile_id: str) -> dict[str, Any]:
+        profile = store.get_profile(profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        return profile
 
     @app.post("/api/v1/profiles", status_code=201, dependencies=[Depends(scope_dep("profiles:write"))])
     async def api_create_profile(body: ProfileCreateRequest) -> dict[str, Any]:
@@ -250,9 +321,56 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 description=body.description,
                 target_url_pattern=body.target_url_pattern,
                 selectors=[s.model_dump() for s in body.selectors],
+                item_selector=body.item_selector,
+                item_selector_type=body.item_selector_type,
             )
         except Exception as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("profiles:write"))])
+    async def api_patch_profile(profile_id: str, body: ProfilePatchRequest) -> dict[str, Any]:
+        existing = store.get_profile(profile_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        updates = body.model_dump(exclude_unset=True)
+        for non_nullable in (
+            "name",
+            "description",
+            "target_url_pattern",
+            "selectors",
+            "item_selector_type",
+        ):
+            if non_nullable in updates and updates[non_nullable] is None:
+                raise HTTPException(
+                    status_code=422, detail=f"{non_nullable} cannot be null"
+                )
+
+        name = updates.get("name", existing["name"])
+        description = updates.get("description", existing["description"])
+        target_url_pattern = updates.get(
+            "target_url_pattern", existing["target_url_pattern"]
+        )
+        selectors = updates.get("selectors", existing["selectors"])
+        item_selector = updates.get("item_selector", existing.get("item_selector"))
+        item_selector_type = updates.get(
+            "item_selector_type", existing.get("item_selector_type") or "css"
+        )
+
+        try:
+            updated = store.update_profile(
+                profile_id=profile_id,
+                name=name,
+                description=description,
+                target_url_pattern=target_url_pattern,
+                selectors=selectors,
+                item_selector=item_selector,
+                item_selector_type=item_selector_type,
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        return updated
 
     @app.delete("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("profiles:write"))])
     async def api_delete_profile(profile_id: str) -> dict[str, Any]:
@@ -330,6 +448,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "job": job,
                 "attempts": store.get_attempts(job_id),
                 "fields": store.get_extraction_results(job_id),
+                "items": store.get_extraction_records(job_id),
                 "markdown": artifacts.read_text(job_id, "content.md") or "",
                 "json_text": artifacts.read_text(job_id, "result.json") or "",
                 "csv_text": artifacts.read_text(job_id, "result.csv") or "",

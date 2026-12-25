@@ -3,7 +3,7 @@
 {% block content %}
 <div class="bg-panel border border-line rounded-lg p-5 mb-5">
   <h1 class="text-lg font-semibold text-white mb-1">Adaptive Selector Lab</h1>
-  <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (single-record flat fields in v0.1.0). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
+  <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (flat fields or repeating rows via optional <code>item_selector</code>). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
 
   <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
     <label class="text-xs text-slate-300">Snapshot Job:</label>
@@ -23,6 +23,13 @@
       <textarea id="lab-selectors" rows="10" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
   {"name": "title", "selector": "h1", "type": "css", "adaptive": true, "required": true}
 ]</textarea>
+      <div class="grid grid-cols-2 gap-2">
+        <input id="lab-item-selector" name="item_selector" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+        <select id="lab-item-selector-type" name="item_selector_type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+          <option value="css">css</option>
+          <option value="xpath">xpath</option>
+        </select>
+      </div>
       <div class="flex gap-2">
         <button onclick="runLabTest()" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">
           Test on Snapshot
@@ -36,19 +43,66 @@
     <div>
       <div class="text-xs uppercase tracking-wider text-slate-400 mb-3">Live Extraction Preview</div>
       <pre id="lab-output" class="p-3 rounded-md bg-canvas border border-line text-xs font-mono text-emerald-300 min-h-[220px] overflow-auto">Click "Test on Snapshot" to extract fields.</pre>
+      <div id="lab-items" class="mt-3 overflow-auto"></div>
     </div>
   </div>
   <script>
+    function renderItemsTable(data) {
+      const container = document.getElementById('lab-items');
+      container.innerHTML = '';
+      if (!data.items || data.items.length < 2) return;
+      const fields = Object.keys((data.items[0] && data.items[0].fields) || {});
+      const table = document.createElement('table');
+      table.className = 'w-full text-xs border border-line';
+      const thead = document.createElement('thead');
+      const headRow = document.createElement('tr');
+      ['Row', ...fields].forEach(label => {
+        const th = document.createElement('th');
+        th.className = 'text-left p-2 text-slate-400 border-b border-line';
+        th.textContent = label;
+        headRow.appendChild(th);
+      });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      const tbody = document.createElement('tbody');
+      data.items.forEach(item => {
+        const tr = document.createElement('tr');
+        const rowCell = document.createElement('td');
+        rowCell.className = 'p-2 font-mono text-slate-400 border-b border-line';
+        rowCell.textContent = item.row_index;
+        tr.appendChild(rowCell);
+        fields.forEach(name => {
+          const td = document.createElement('td');
+          td.className = 'p-2 text-white border-b border-line';
+          const info = (item.fields && item.fields[name]) || {};
+          td.textContent = info.value || '—';
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      container.appendChild(table);
+    }
     async function runLabTest() {
       const out = document.getElementById('lab-output');
       try {
         const selectors = JSON.parse(document.getElementById('lab-selectors').value);
+        const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
+        const itemSelectorType = document.getElementById('lab-item-selector-type').value;
         const res = await fetch('/api/v1/lab/test', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({job_id: '{{ selected_job.id }}', selectors, auto_save: true})
+          body: JSON.stringify({
+            job_id: '{{ selected_job.id }}',
+            selectors,
+            item_selector: itemSelector,
+            item_selector_type: itemSelectorType,
+            auto_save: true
+          })
         });
-        out.textContent = JSON.stringify(await res.json(), null, 2);
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        renderItemsTable(data);
       } catch (e) {
         out.textContent = 'Error: ' + e;
       }
@@ -57,10 +111,19 @@
       const name = document.getElementById('profile-name').value.trim();
       if (!name) return alert('Enter a profile name');
       const selectors = JSON.parse(document.getElementById('lab-selectors').value);
+      const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
+      const itemSelectorType = document.getElementById('lab-item-selector-type').value;
       const res = await fetch('/api/v1/profiles', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({name, description: 'Created in Selector Lab', target_url_pattern: '{{ selected_job.url }}', selectors})
+        body: JSON.stringify({
+          name,
+          description: 'Created in Selector Lab',
+          target_url_pattern: '{{ selected_job.url }}',
+          selectors,
+          item_selector: itemSelector,
+          item_selector_type: itemSelectorType
+        })
       });
       document.getElementById('lab-output').textContent = JSON.stringify(await res.json(), null, 2);
     }

@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from app.artifacts import FileArtifactStore
-from app.parser import extract_fields, html_to_markdown, render_csv, render_json
+from app.parser import extract_fields, extract_records, html_to_markdown, render_csv, render_json
 
 
 def test_direct_extraction_and_adaptive_relocation(tmp_path: Path):
@@ -99,6 +99,288 @@ def test_render_csv_and_json_single_record():
     )
     parsed = json.loads(json_text)
     assert parsed["fields"]["price"]["match_mode"] == "adaptive_relocated"
+
+
+def test_extract_records_css_item_selector_is_relative_and_ordered(tmp_path: Path):
+    html = """
+    <html><body>
+      <h2 class="name">Page Heading</h2>
+      <span class="price">$0.00</span>
+      <div class="product-card">
+        <h2 class="name">Alpha</h2>
+        <span class="price">$10.00</span>
+      </div>
+      <div class="product-card">
+        <h2 class="name">Beta</h2>
+        <span class="price">$20.00</span>
+      </div>
+    </body></html>
+    """
+    selectors = [
+        {"name": "title", "selector": ".name", "type": "css", "adaptive": True},
+        {"name": "price", "selector": ".price", "type": "css", "adaptive": True},
+    ]
+
+    records = extract_records(
+        html,
+        selectors,
+        item_selector=".product-card",
+        adaptive_dir=tmp_path / "adaptive",
+    )
+
+    assert len(records) == 2
+    assert records[0]["title"]["value"] == "Alpha"
+    assert records[0]["price"]["value"] == "$10.00"
+    assert records[1]["title"]["value"] == "Beta"
+    assert records[1]["price"]["value"] == "$20.00"
+    assert all(field["match_mode"] == "direct" for record in records for field in record.values())
+
+
+def test_extract_records_xpath_item_selector(tmp_path: Path):
+    html = """
+    <html><body>
+      <ul>
+        <li class="row-item"><span class="label">One</span></li>
+        <li class="row-item"><span class="label">Two</span></li>
+      </ul>
+    </body></html>
+    """
+    selectors = [
+        {"name": "label", "selector": ".label", "type": "css", "adaptive": True},
+        {"name": "direct_label", "selector": ":scope > .label", "type": "css", "adaptive": True},
+    ]
+
+    records = extract_records(
+        html,
+        selectors,
+        item_selector="//li[@class='row-item']",
+        item_selector_type="xpath",
+        adaptive_dir=tmp_path / "adaptive",
+    )
+
+    assert [record["label"]["value"] for record in records] == ["One", "Two"]
+    assert [record["direct_label"]["value"] for record in records] == ["One", "Two"]
+
+
+def test_extract_records_max_items_truncates(tmp_path: Path):
+    cards = "".join(
+        f'<div class="card"><h2 class="title">Item {i}</h2></div>' for i in range(1, 6)
+    )
+    html = f"<html><body>{cards}</body></html>"
+    selectors = [{"name": "title", "selector": ".title", "type": "css", "adaptive": True}]
+
+    records = extract_records(
+        html,
+        selectors,
+        item_selector=".card",
+        max_items=3,
+        adaptive_dir=tmp_path / "adaptive",
+    )
+
+    assert [record["title"]["value"] for record in records] == ["Item 1", "Item 2", "Item 3"]
+
+
+def test_extract_records_saves_fingerprints_only_from_row_zero(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    selectors = [
+        {"name": "title", "selector": "h1.title", "type": "css", "adaptive": True},
+        {"name": "price", "selector": ".old-price", "type": "css", "adaptive": True},
+    ]
+    html = """
+    <html><body>
+      <article class="card">
+        <h1 class="title">Alpha</h1>
+        <div class="pricing">
+          <span class="old-price" id="item-price" aria-label="price">$10.00</span>
+        </div>
+      </article>
+      <article class="card">
+        <h1 class="title">Sparse Beta</h1>
+        <span class="old-price">EUR 20</span>
+      </article>
+    </body></html>
+    """
+
+    records = extract_records(
+        html,
+        selectors,
+        item_selector=".card",
+        profile_key="cards-v1",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+
+    assert [record["price"]["value"] for record in records] == ["$10.00", "EUR 20"]
+    saved = json.loads((adaptive_dir / "cards-v1.json").read_text(encoding="utf-8"))
+    assert saved["price"]["text"] == "$10.00"
+    assert saved["price"]["attrs"]["id"] == "item-price"
+
+    redesigned_html = """
+    <html><body>
+      <article class="card">
+        <h1 class="title">Alpha</h1>
+        <div class="pricing">
+          <span class="new-price" id="item-price" aria-label="price">$10.00</span>
+        </div>
+      </article>
+    </body></html>
+    """
+    relocated = extract_records(
+        redesigned_html,
+        selectors,
+        item_selector=".card",
+        profile_key="cards-v1",
+        adaptive_dir=adaptive_dir,
+        auto_save=False,
+    )
+    assert relocated[0]["price"]["value"] == "$10.00"
+    assert relocated[0]["price"]["match_mode"] == "adaptive_relocated"
+    assert relocated[0]["price"]["similarity"] > 0.0
+
+
+def test_extract_records_auto_save_false_writes_no_fingerprint(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    html = """
+    <html><body>
+      <article class="card"><h1 class="title">Alpha</h1></article>
+    </body></html>
+    """
+    selectors = [{"name": "title", "selector": "h1.title", "type": "css", "adaptive": True}]
+
+    records = extract_records(
+        html,
+        selectors,
+        item_selector=".card",
+        profile_key="no-save",
+        adaptive_dir=adaptive_dir,
+        auto_save=False,
+    )
+
+    assert records[0]["title"]["match_mode"] == "direct"
+    assert not (adaptive_dir / "no-save.json").exists()
+
+
+def test_single_record_mode_and_exports_are_backwards_compatible():
+    html = '<html><body><h1 class="title">Solo Product</h1></body></html>'
+    selectors = [{"name": "title", "selector": "h1.title", "type": "css", "adaptive": True}]
+
+    fields = extract_fields(html=html, selectors=selectors)
+    assert fields["title"]["value"] == "Solo Product"
+
+    assert extract_records(html=html, selectors=selectors, item_selector=None) == [fields]
+    assert extract_records(html=html, selectors=selectors, item_selector="") == [fields]
+
+    csv_text = render_csv(
+        job_id="job_single",
+        url="https://example.com",
+        tier_used="http",
+        fields=fields,
+    )
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    assert list(rows[0].keys()) == ["job_id", "url", "tier_used", "title"]
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Solo Product"
+
+    json_text = render_json(
+        job_id="job_single",
+        url="https://example.com",
+        final_url="https://example.com",
+        status="completed",
+        tier_used="http",
+        http_status=200,
+        duration_ms=100,
+        escalation_trace=[],
+        fields=fields,
+        item_selector=None,
+    )
+    parsed = json.loads(json_text)
+    assert "item_selector" not in parsed
+    assert "item_count" not in parsed
+    assert "items" not in parsed
+    assert parsed["fields"] == fields
+
+
+def test_render_csv_and_json_multi_row_records():
+    records = [
+        {
+            "title": {"value": "First", "match_mode": "direct", "similarity": 1.0},
+            "price": {"value": "$1.00", "match_mode": "direct", "similarity": 1.0},
+        },
+        {
+            "title": {"value": "Second", "match_mode": "direct", "similarity": 1.0},
+            "price": {"value": "$2.00", "match_mode": "direct", "similarity": 1.0},
+        },
+    ]
+    csv_text = render_csv(
+        job_id="job_multi",
+        url="https://example.com",
+        tier_used="dynamic",
+        fields=records[0],
+        records=records,
+        item_selector=".card",
+    )
+    reader = csv.DictReader(io.StringIO(csv_text))
+    rows = list(reader)
+    assert reader.fieldnames == ["job_id", "url", "tier_used", "row_index", "title", "price"]
+    assert len(rows) == 2
+    assert rows[0]["row_index"] == "0"
+    assert rows[0]["title"] == "First"
+    assert rows[1]["row_index"] == "1"
+    assert rows[1]["title"] == "Second"
+    assert rows[1]["price"] == "$2.00"
+
+    json_text = render_json(
+        job_id="job_multi",
+        url="https://example.com",
+        final_url="https://example.com",
+        status="completed",
+        tier_used="dynamic",
+        http_status=200,
+        duration_ms=250,
+        escalation_trace=[],
+        fields=records[0],
+        records=records,
+        item_selector=".card",
+    )
+    parsed = json.loads(json_text)
+    assert parsed["item_selector"] == ".card"
+    assert parsed["item_count"] == 2
+    assert parsed["items"] == [
+        {"row_index": 0, "fields": records[0]},
+        {"row_index": 1, "fields": records[1]},
+    ]
+    assert parsed["fields"] == records[0]
+
+    empty_csv = render_csv(
+        job_id="job_empty",
+        url="https://example.com",
+        tier_used="dynamic",
+        fields={},
+        records=[],
+        item_selector=".card",
+    )
+    assert list(csv.reader(io.StringIO(empty_csv))) == [
+        ["job_id", "url", "tier_used", "row_index"]
+    ]
+
+    empty_json = render_json(
+        job_id="job_empty",
+        url="https://example.com",
+        final_url="https://example.com",
+        status="completed",
+        tier_used="dynamic",
+        http_status=200,
+        duration_ms=10,
+        escalation_trace=[],
+        fields={},
+        records=[],
+        item_selector=".card",
+    )
+    empty_parsed = json.loads(empty_json)
+    assert empty_parsed["item_selector"] == ".card"
+    assert empty_parsed["item_count"] == 0
+    assert empty_parsed["items"] == []
+    assert empty_parsed["fields"] == {}
 
 
 def test_artifact_store_atomic_write_and_retention_sweep(tmp_path: Path):

@@ -90,6 +90,13 @@ def _save_fingerprints(path: Path, data: dict[str, dict[str, Any]]) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def _load_fingerprint_state(
+    adaptive_dir: Path | None, profile_key: str
+) -> tuple[Path | None, dict[str, dict[str, Any]]]:
+    fp_path = (Path(adaptive_dir) / f"{profile_key}.json") if adaptive_dir else None
+    return fp_path, (_load_fingerprints(fp_path) if fp_path else {})
+
+
 def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> Any | None:
     sel_type = (sel_type or "css").lower()
     if sel_type == "css":
@@ -122,17 +129,13 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> Any | N
     return None
 
 
-def extract_fields(
-    html: str,
+def _extract_from_root(
+    root: Any,
     selectors: list[dict[str, Any]],
-    profile_key: str = "default",
-    adaptive_dir: Path | None = None,
-    auto_save: bool = True,
-) -> dict[str, dict[str, Any]]:
-    """Extract single-record named fields with direct or adaptive relocation tracking."""
-    soup = BeautifulSoup(html, "lxml")
-    fp_path = (Path(adaptive_dir) / f"{profile_key}.json") if adaptive_dir else None
-    fingerprints = _load_fingerprints(fp_path) if fp_path else {}
+    fingerprints: dict[str, dict[str, Any]],
+    allow_save: bool,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Extract named fields relative to root and optionally update fingerprints."""
     fp_changed = False
     results: dict[str, dict[str, Any]] = {}
 
@@ -142,7 +145,7 @@ def extract_fields(
         sel_type = spec.get("type", "css")
         adaptive = bool(spec.get("adaptive", True))
 
-        matched = _select_direct(soup, selector, sel_type)
+        matched = _select_direct(root, selector, sel_type)
         if matched is not None:
             value = matched.get_text(" ", strip=True)
             results[name] = {
@@ -150,17 +153,17 @@ def extract_fields(
                 "match_mode": "direct",
                 "similarity": 1.0,
             }
-            if adaptive and auto_save and fp_path is not None:
+            if adaptive and allow_save:
                 fingerprints[name] = _fingerprint_element(matched)
                 fp_changed = True
             continue
 
-        # Attempt adaptive relocation from saved fingerprint
+        # Attempt adaptive relocation from saved fingerprint within this root
         if adaptive and name in fingerprints:
             fp = fingerprints[name]
             best_el = None
             best_score = 0.0
-            for candidate in soup.find_all(fp.get("tag", True)):
+            for candidate in root.find_all(fp.get("tag", True)):
                 score = _similarity_score(fp, candidate)
                 if score > best_score:
                     best_score = score
@@ -179,9 +182,99 @@ def extract_fields(
             "similarity": 0.0,
         }
 
+    return results, fp_changed
+
+
+def extract_fields(
+    html: str,
+    selectors: list[dict[str, Any]],
+    profile_key: str = "default",
+    adaptive_dir: Path | None = None,
+    auto_save: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Extract single-record named fields with direct or adaptive relocation tracking."""
+    soup = BeautifulSoup(html, "lxml")
+    fp_path, fingerprints = _load_fingerprint_state(adaptive_dir, profile_key)
+    results, fp_changed = _extract_from_root(
+        soup, selectors, fingerprints, allow_save=bool(auto_save and fp_path is not None)
+    )
     if fp_changed and fp_path is not None:
         _save_fingerprints(fp_path, fingerprints)
     return results
+
+
+def _select_item_containers(
+    html: str,
+    soup: BeautifulSoup,
+    item_selector: str,
+    item_selector_type: str,
+    max_items: int,
+) -> list[Any]:
+    limit = max(0, int(max_items))
+    if limit == 0:
+        return []
+    if (item_selector_type or "css").lower() == "xpath":
+        from lxml import html as lxml_html
+
+        tree = lxml_html.fromstring(html)
+        containers: list[Any] = []
+        for node in tree.xpath(item_selector):
+            if not hasattr(node, "tag"):
+                continue
+            wrapper = BeautifulSoup(lxml_html.tostring(node, encoding="unicode"), "html.parser")
+            container = wrapper.find(True)
+            if container is not None:
+                containers.append(container)
+                if len(containers) >= limit:
+                    break
+        return containers
+    return soup.select(item_selector, limit=limit)
+
+
+def extract_records(
+    html: str,
+    selectors: list[dict[str, Any]],
+    item_selector: str | None = None,
+    item_selector_type: str = "css",
+    max_items: int = 500,
+    profile_key: str = "default",
+    adaptive_dir: Path | None = None,
+    auto_save: bool = True,
+) -> list[dict[str, dict[str, Any]]]:
+    """Extract one record per matched item container, or a single record if no item_selector."""
+    selector_text = (item_selector or "").strip()
+    if not selector_text:
+        return [
+            extract_fields(
+                html=html,
+                selectors=selectors,
+                profile_key=profile_key,
+                adaptive_dir=adaptive_dir,
+                auto_save=auto_save,
+            )
+        ]
+
+    soup = BeautifulSoup(html, "lxml")
+    fp_path, fingerprints = _load_fingerprint_state(adaptive_dir, profile_key)
+    fp_changed = False
+
+    containers = _select_item_containers(
+        html, soup, selector_text, item_selector_type, max_items
+    )
+    records: list[dict[str, dict[str, Any]]] = []
+    for row_index, container in enumerate(containers):
+        # Only row 0 direct matches may update/save adaptive fingerprints.
+        allow_save = bool(auto_save and fp_path is not None and row_index == 0)
+        fields, changed = _extract_from_root(
+            container, selectors, fingerprints, allow_save=allow_save
+        )
+        records.append(fields)
+        if changed:
+            fp_changed = True
+
+    if fp_changed and fp_path is not None:
+        _save_fingerprints(fp_path, fingerprints)
+    return records
 
 
 def html_to_markdown(html: str) -> str:
@@ -205,17 +298,55 @@ def html_to_markdown(html: str) -> str:
     return "\n".join(compact).strip()
 
 
+def _resolve_item_records(
+    fields: dict[str, dict[str, Any]],
+    records: list[dict[str, dict[str, Any]]] | None,
+    item_selector: str | None,
+) -> tuple[str, list[dict[str, dict[str, Any]]]]:
+    selector_text = (item_selector or "").strip()
+    if not selector_text:
+        return "", []
+    row_records = records if records is not None else ([fields] if fields else [])
+    return selector_text, row_records
+
+
+def _cell_value(field: dict[str, Any] | None) -> Any:
+    return (field or {}).get("value") or ""
+
+
 def render_csv(
     job_id: str,
     url: str,
     tier_used: str | None,
     fields: dict[str, dict[str, Any]],
+    records: list[dict[str, dict[str, Any]]] | None = None,
+    item_selector: str | None = None,
 ) -> str:
     buf = io.StringIO()
-    field_names = list(fields.keys())
     writer = csv.writer(buf)
+    selector_text, row_records = _resolve_item_records(fields, records, item_selector)
+    if selector_text:
+        field_names = list(fields.keys())
+        for record in row_records:
+            for name in record:
+                if name not in field_names:
+                    field_names.append(name)
+        writer.writerow(["job_id", "url", "tier_used", "row_index", *field_names])
+        for row_index, record in enumerate(row_records):
+            writer.writerow(
+                [
+                    job_id,
+                    url,
+                    tier_used or "",
+                    row_index,
+                    *[_cell_value(record.get(k)) for k in field_names],
+                ]
+            )
+        return buf.getvalue()
+
+    field_names = list(fields.keys())
     writer.writerow(["job_id", "url", "tier_used", *field_names])
-    writer.writerow([job_id, url, tier_used or "", *[fields[k].get("value") or "" for k in field_names]])
+    writer.writerow([job_id, url, tier_used or "", *[_cell_value(fields[k]) for k in field_names]])
     return buf.getvalue()
 
 
@@ -229,6 +360,8 @@ def render_json(
     duration_ms: int,
     escalation_trace: list[dict[str, Any]],
     fields: dict[str, dict[str, Any]],
+    records: list[dict[str, dict[str, Any]]] | None = None,
+    item_selector: str | None = None,
 ) -> str:
     payload = {
         "job_id": job_id,
@@ -243,4 +376,13 @@ def render_json(
         "markdown_path": f"/api/v1/jobs/{job_id}/artifacts/markdown",
         "html_path": f"/api/v1/jobs/{job_id}/artifacts/html",
     }
+    selector_text, row_records = _resolve_item_records(fields, records, item_selector)
+    if selector_text:
+        payload["item_selector"] = selector_text
+        payload["item_count"] = len(row_records)
+        payload["items"] = [
+            {"row_index": row_index, "fields": record}
+            for row_index, record in enumerate(row_records)
+        ]
+        payload["fields"] = row_records[0] if row_records else {}
     return json.dumps(payload, indent=2)

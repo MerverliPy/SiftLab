@@ -26,7 +26,7 @@ from app.browser_client import HttpBrowserClient
 from app.config import Settings
 from app.parser import extract_fields
 from app.runner import JobRunner
-from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, validate_and_pin_host
+from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
 from app.store import SqliteJobStore
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -75,7 +75,12 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         app_http_timeout_s=cfg.app_http_timeout_s,
         worker_hard_deadline_s=cfg.worker_hard_deadline_s,
     )
-    proxy = SSRFEgressProxy(host=cfg.ssrf_proxy_host, port=cfg.ssrf_proxy_port, allow_private=cfg.allow_private_networks)
+    proxy = SSRFEgressProxy(
+        host=cfg.ssrf_proxy_host,
+        port=cfg.ssrf_proxy_port,
+        allow_private=cfg.allow_private_networks,
+        idle_timeout_s=cfg.ssrf_pipe_idle_timeout_s,
+    )
     runner = JobRunner(
         settings=cfg,
         store=store,
@@ -172,7 +177,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     @app.post("/api/v1/jobs", status_code=201, dependencies=[Depends(scope_dep("jobs:write"))])
     async def api_create_job(body: JobCreateRequest) -> dict[str, Any]:
         try:
-            validate_and_pin_host(body.url, allow_private=cfg.allow_private_networks)
+            await async_validate_and_pin_host(body.url, allow_private=cfg.allow_private_networks)
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
         return store.create_job(
@@ -301,7 +306,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
         try:
-            validate_and_pin_host(url, allow_private=cfg.allow_private_networks)
+            await async_validate_and_pin_host(url, allow_private=cfg.allow_private_networks)
         except SSRFBlockedError as exc:
             return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {exc}</div>", status_code=400)
         job = store.create_job(url=url, mode=mode, profile_id=profile_id or None)

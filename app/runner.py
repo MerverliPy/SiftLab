@@ -20,6 +20,37 @@ from app.ssrf_proxy import SSRFBlockedError, async_validate_and_pin_host
 from app.store import SqliteJobStore
 
 
+def _has_missing_required_selector(
+    html: str,
+    selectors: list[dict[str, Any]],
+    item_selector: str | None = None,
+    item_selector_type: str = "css",
+) -> bool:
+    """Return True if any required selector fails to match (without mutating fingerprints)."""
+    required_names = [
+        sel["name"] for sel in selectors if sel.get("required") and sel.get("name")
+    ]
+    if not required_names or not html:
+        return False
+    records = extract_records(
+        html=html,
+        selectors=selectors,
+        item_selector=item_selector,
+        item_selector_type=item_selector_type,
+        max_items=1,
+        adaptive_dir=None,
+        auto_save=False,
+    )
+    if not records:
+        return True
+    first = records[0]
+    for name in required_names:
+        field = first.get(name)
+        if not field or field.get("match_mode") == "missing" or field.get("value") is None:
+            return True
+    return False
+
+
 def _parse_and_export_sync(
     job_id: str,
     url: str,
@@ -354,11 +385,26 @@ class JobRunner:
                 final_state = "failed"
                 break
 
+            missing_required = False
+            if (
+                mode == "auto"
+                and tier == "http"
+                and html
+                and any(sel.get("required") for sel in selectors)
+            ):
+                missing_required = await asyncio.to_thread(
+                    _has_missing_required_selector,
+                    html,
+                    selectors,
+                    item_selector,
+                    item_selector_type,
+                )
+
             decision = classify_fetch_outcome(
                 current_tier=tier,
                 status_code=status_code,
                 html=html,
-                missing_required_selector=False,
+                missing_required_selector=missing_required,
             )
             entry = {
                 "attempt_num": attempt_num,

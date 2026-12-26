@@ -581,3 +581,206 @@ async def test_runner_normal_job_succeeds_without_sweep_when_space_sufficient(
     assert finished["status"] == "completed"
     assert calls == {"has_free": 1, "sweep": 0}
     assert artifacts.read_text(job["id"], "raw.html") == html
+
+
+async def test_auto_mode_escalates_to_dynamic_when_repeating_required_selector_missing(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="js-quotes",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "text", "selector": ".text", "type": "css", "adaptive": True, "required": True},
+            {"name": "author", "selector": ".author", "type": "css", "adaptive": True, "required": True},
+        ],
+        item_selector=".quote",
+        item_selector_type="css",
+    )
+    job = store.create_job("https://quotes.toscrape.com/js/", mode="auto", profile_id=profile["id"])
+
+    shell_html = (
+        "<html><body><h1>Quotes to Scrape</h1>"
+        "<p>Loading quotes via JavaScript script tag with plenty of visible text so is_js_shell returns False here.</p>"
+        "<script>renderQuotes()</script></body></html>"
+    )
+    rendered_html = (
+        "<html><body>"
+        '<div class="quote"><span class="text">Hello JS</span><small class="author">Ada</small></div>'
+        "</body></html>"
+    )
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": shell_html, "duration_ms": 12}
+
+    class _DynamicBrowserClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def health(self) -> dict[str, Any]:
+            return {"status": "online"}
+
+        async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs["tier"])
+            return {
+                "ok": True,
+                "status_code": 200,
+                "final_url": kwargs["url"],
+                "html": rendered_html,
+                "duration_ms": 40,
+            }
+
+        async def cancel(self, job_id: str) -> bool:
+            return True
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    browser = _DynamicBrowserClient()
+    runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "dynamic"
+    assert browser.calls == ["dynamic"]
+    attempts = store.get_attempts(job["id"])
+    assert len(attempts) == 2
+    assert attempts[0]["tier"] == "http"
+    assert attempts[0]["outcome"] == "escalated"
+    assert attempts[0]["escalation_reason"] == "required_selector_missing"
+    assert attempts[1]["tier"] == "dynamic"
+    assert attempts[1]["outcome"] == "succeeded"
+
+
+async def test_auto_mode_escalates_to_dynamic_when_single_required_selector_missing(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="single-req",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "price", "selector": ".price", "type": "css", "adaptive": False, "required": True},
+        ],
+    )
+    job = store.create_job("https://example.com/product", mode="auto", profile_id=profile["id"])
+
+    shell_html = (
+        "<html><body><h1>Widget</h1>"
+        "<p>This description has plenty of visible text so is_js_shell does not trigger on length alone.</p>"
+        "</body></html>"
+    )
+    rendered_html = '<html><body><h1>Widget</h1><span class="price">$19.99</span></body></html>'
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": shell_html, "duration_ms": 10}
+
+    class _DynamicBrowserClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def health(self) -> dict[str, Any]:
+            return {"status": "online"}
+
+        async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs["tier"])
+            return {
+                "ok": True,
+                "status_code": 200,
+                "final_url": kwargs["url"],
+                "html": rendered_html,
+                "duration_ms": 30,
+            }
+
+        async def cancel(self, job_id: str) -> bool:
+            return True
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    browser = _DynamicBrowserClient()
+    runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "dynamic"
+    assert browser.calls == ["dynamic"]
+    attempts = store.get_attempts(job["id"])
+    assert attempts[0]["escalation_reason"] == "required_selector_missing"
+
+
+async def test_auto_mode_stays_on_http_when_required_selector_present(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="static-quotes",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "text", "selector": ".text", "type": "css", "adaptive": True, "required": True},
+        ],
+        item_selector=".quote",
+        item_selector_type="css",
+    )
+    job = store.create_job("https://example.com/quotes", mode="auto", profile_id=profile["id"])
+
+    html = '<html><body><div class="quote"><span class="text">Static quote</span></div></body></html>'
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": html, "duration_ms": 8}
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "http"
+    attempts = store.get_attempts(job["id"])
+    assert len(attempts) == 1
+    assert attempts[0]["outcome"] == "succeeded"
+
+
+async def test_explicit_http_mode_does_not_escalate_on_missing_required_selector(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="single-req-http",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "price", "selector": ".price", "type": "css", "adaptive": False, "required": True},
+        ],
+    )
+    job = store.create_job("https://example.com/product", mode="http", profile_id=profile["id"])
+    html = "<html><body><h1>Widget</h1><p>No price element here at all.</p></body></html>"
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": html, "duration_ms": 8}
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "http"
+

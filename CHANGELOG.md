@@ -2,6 +2,17 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.2.1] - 2026-12-26
+
+### Added
+- **Bounded `SSRFEgressProxy`:** Global active-connection cap (`SSRF_PROXY_MAX_CONNECTIONS=64`), per-`pinned_ip` cap (`SSRF_PROXY_MAX_CONNS_PER_HOST=16`) returning `429 Too Many Requests`, header count (`SSRF_PROXY_MAX_HEADERS=100`) and byte caps (`SSRF_PROXY_MAX_HEADER_BYTES=65536`) returning `431 Request Header Fields Too Large`, `StreamReader` line-limit alignment, independent `finally:` slot release, and live `proxy.stats()`.
+- **Non-Blocking `/data` Disk Circuit Breaker:** `FileArtifactStore.disk_usage()` / `has_free_space()` and `MIN_FREE_DISK_BYTES` (default `5 GiB`). Returns `507 Insufficient Storage` on `POST /api/v1/jobs` and `POST /ui/jobs`, and runs a single `asyncio.to_thread(sweep_expired)` attempt inside `JobRunner` before failing cleanly with `DISK_LOW_ERROR`.
+- **Read-Only Gate Telemetry (`GET /api/v1/stats`):** Requires `jobs:read`; reports `window_days`, `total_jobs`, `by_status`, `by_tier`, `by_client`, normalized `repeated_urls`, `same_domain_burst_days` (`>10`/day), lifetime adaptive relocation/missing totals, disk usage, `disk_low`, and `ssrf_proxy` counters with zero schema migrations and zero secret leakage.
+- **Opt-In Soak Checker:** Added standalone `scripts/soak_check.py` (never runs in CI; env-var auth only).
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations; rollback to `v0.2.0` requires only re-pinning `SIFTLAB_VERSION=v0.2.0` and running `docker compose up -d`.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

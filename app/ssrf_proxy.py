@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 ALLOWED_SCHEMES = {"http", "https"}
+TOO_MANY_REQUESTS_MESSAGE = "Too Many Requests"
+HEADER_TOO_LARGE_MESSAGE = "Request Header Fields Too Large"
 
 
 class SSRFBlockedError(ValueError):
@@ -188,16 +190,42 @@ class SSRFEgressProxy:
         port: int = 8899,
         allow_private: bool = False,
         idle_timeout_s: float = 60.0,
+        max_connections: int = 64,
+        max_conns_per_host: int = 16,
+        max_headers: int = 100,
+        max_header_bytes: int = 65536,
     ) -> None:
         self.host = host
         self._requested_port = port
         self.port = port
         self.allow_private = allow_private
         self.idle_timeout_s = idle_timeout_s
+        self.max_connections = max_connections
+        self.max_conns_per_host = max_conns_per_host
+        self.max_headers = max_headers
+        self.max_header_bytes = max_header_bytes
         self._server: asyncio.AbstractServer | None = None
+        self._active_connections = 0
+        self._active_by_ip: dict[str, int] = {}
+        self._rejected_429 = 0
+        self._rejected_431 = 0
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "active_connections": self._active_connections,
+            "max_connections": self.max_connections,
+            "active_hosts": len(self._active_by_ip),
+            "rejected_429": self._rejected_429,
+            "rejected_431": self._rejected_431,
+        }
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle_client, self.host, self._requested_port)
+        self._server = await asyncio.start_server(
+            self._handle_client,
+            self.host,
+            self._requested_port,
+            limit=max(65536, self.max_header_bytes),
+        )
         sock = self._server.sockets[0]
         self.port = sock.getsockname()[1]
 
@@ -219,12 +247,37 @@ class SSRFEgressProxy:
         writer.close()
         await writer.wait_closed()
 
+    async def _reject_429(self, writer: asyncio.StreamWriter) -> None:
+        self._rejected_429 += 1
+        await self._send_error(writer, 429, TOO_MANY_REQUESTS_MESSAGE)
+
+    async def _reject_431(self, writer: asyncio.StreamWriter) -> None:
+        self._rejected_431 += 1
+        await self._send_error(writer, 431, HEADER_TOO_LARGE_MESSAGE)
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        global_acquired = False
+        acquired_ip: str | None = None
         try:
-            request_line = await asyncio.wait_for(reader.readline(), timeout=15)
+            if self._active_connections >= self.max_connections:
+                await self._reject_429(writer)
+                return
+            self._active_connections += 1
+            global_acquired = True
+
+            try:
+                request_line = await asyncio.wait_for(reader.readline(), timeout=15)
+            except (ValueError, asyncio.LimitOverrunError):
+                await self._reject_431(writer)
+                return
             if not request_line:
                 writer.close()
                 await writer.wait_closed()
+                return
+
+            total_bytes = len(request_line)
+            if total_bytes > self.max_header_bytes:
+                await self._reject_431(writer)
                 return
 
             parts = request_line.decode("latin-1").strip().split()
@@ -235,9 +288,17 @@ class SSRFEgressProxy:
             method, target, version = parts[0], parts[1], parts[2]
             headers: list[bytes] = []
             while True:
-                line = await asyncio.wait_for(reader.readline(), timeout=15)
+                try:
+                    line = await asyncio.wait_for(reader.readline(), timeout=15)
+                except (ValueError, asyncio.LimitOverrunError):
+                    await self._reject_431(writer)
+                    return
                 if line in (b"\r\n", b"\n", b""):
                     break
+                if len(headers) >= self.max_headers or total_bytes + len(line) > self.max_header_bytes:
+                    await self._reject_431(writer)
+                    return
+                total_bytes += len(line)
                 headers.append(line)
 
             try:
@@ -245,6 +306,12 @@ class SSRFEgressProxy:
             except SSRFBlockedError as exc:
                 await self._send_error(writer, 403, f"SSRF Blocked: {exc}")
                 return
+
+            if self._active_by_ip.get(pinned.pinned_ip, 0) >= self.max_conns_per_host:
+                await self._reject_429(writer)
+                return
+            self._active_by_ip[pinned.pinned_ip] = self._active_by_ip.get(pinned.pinned_ip, 0) + 1
+            acquired_ip = pinned.pinned_ip
 
             try:
                 upstream_r, upstream_w = await asyncio.wait_for(
@@ -279,3 +346,12 @@ class SSRFEgressProxy:
                 await writer.wait_closed()
             except Exception:
                 pass
+        finally:
+            if acquired_ip is not None:
+                remaining = self._active_by_ip.get(acquired_ip, 0) - 1
+                if remaining > 0:
+                    self._active_by_ip[acquired_ip] = remaining
+                else:
+                    self._active_by_ip.pop(acquired_ip, None)
+            if global_acquired:
+                self._active_connections -= 1

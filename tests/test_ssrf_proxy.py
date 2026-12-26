@@ -6,6 +6,7 @@ import asyncio
 import time
 import pytest
 
+from app.config import Settings
 from app.ssrf_proxy import (
     SSRFBlockedError,
     SSRFEgressProxy,
@@ -255,3 +256,259 @@ async def test_relay_cancels_reverse_pipe_on_timeout_not_on_eof():
     assert bytes(resp_client_w.data) == b"ok"
     assert resp_client_w.closed is True
     assert resp_upstream_w.closed is True
+
+
+def test_v021_settings_defaults(monkeypatch):
+    for var in (
+        "SSRF_PROXY_MAX_CONNECTIONS",
+        "SSRF_PROXY_MAX_CONNS_PER_HOST",
+        "SSRF_PROXY_MAX_HEADERS",
+        "SSRF_PROXY_MAX_HEADER_BYTES",
+        "MIN_FREE_DISK_BYTES",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    settings = Settings.from_env()
+    assert settings.ssrf_proxy_max_connections == 64
+    assert settings.ssrf_proxy_max_conns_per_host == 16
+    assert settings.ssrf_proxy_max_headers == 100
+    assert settings.ssrf_proxy_max_header_bytes == 65536
+    assert settings.min_free_disk_bytes == 5_368_709_120
+
+
+async def _wait_for_stats(proxy: SSRFEgressProxy, predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate(proxy.stats()):
+            return
+        await asyncio.sleep(0.01)
+    assert predicate(proxy.stats())
+
+
+async def _exchange(open_connection, port: int, payload: bytes) -> bytes:
+    reader, writer = await open_connection("127.0.0.1", port)
+    try:
+        writer.write(payload)
+        await writer.drain()
+        return await asyncio.wait_for(reader.read(), timeout=2)
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except ConnectionResetError:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_proxy_global_connection_cap_returns_429_and_recovers():
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, max_connections=1)
+    await proxy.start()
+    assert proxy.stats() == {
+        "active_connections": 0,
+        "max_connections": 1,
+        "active_hosts": 0,
+        "rejected_429": 0,
+        "rejected_431": 0,
+    }
+    real_open_connection = asyncio.open_connection
+    try:
+        holder_r, holder_w = await real_open_connection("127.0.0.1", proxy.port)
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 1)
+
+        second_r, second_w = await real_open_connection("127.0.0.1", proxy.port)
+        second = await asyncio.wait_for(second_r.read(), timeout=2)
+        second_w.close()
+        await second_w.wait_closed()
+        assert second.startswith(b"HTTP/1.1 429")
+        assert proxy.stats()["rejected_429"] == 1
+
+        holder_w.close()
+        await holder_w.wait_closed()
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+
+        third = await _exchange(real_open_connection, proxy.port, b"BAD\r\n\r\n")
+        assert third.startswith(b"HTTP/1.1 400")
+        assert proxy.stats()["rejected_429"] == 1
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_per_pinned_ip_cap_returns_429_without_blocking_second_ip(monkeypatch):
+    proxy = SSRFEgressProxy(
+        host="127.0.0.1",
+        port=0,
+        max_connections=8,
+        max_conns_per_host=1,
+    )
+    await proxy.start()
+    real_open_connection = asyncio.open_connection
+    release = asyncio.Event()
+
+    async def fake_open_connection(host, port, **kwargs):
+        if host == "93.184.216.34":
+            await release.wait()
+            raise ConnectionRefusedError("held target released")
+        if host == "1.1.1.1":
+            raise ConnectionRefusedError("second ip refused")
+        return await real_open_connection(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    first_w = None
+    try:
+        first_r, first_w = await real_open_connection("127.0.0.1", proxy.port)
+        first_w.write(b"GET http://93.184.216.34/ HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n")
+        await first_w.drain()
+        await _wait_for_stats(
+            proxy,
+            lambda s: s["active_connections"] == 1 and s["active_hosts"] == 1,
+        )
+
+        same = await _exchange(
+            real_open_connection,
+            proxy.port,
+            b"GET http://93.184.216.34/ HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n",
+        )
+        assert same.startswith(b"HTTP/1.1 429")
+        assert proxy.stats()["rejected_429"] == 1
+
+        other = await _exchange(
+            real_open_connection,
+            proxy.port,
+            b"GET http://1.1.1.1/ HTTP/1.1\r\nHost: 1.1.1.1\r\n\r\n",
+        )
+        assert other.startswith(b"HTTP/1.1 502")
+        assert proxy.stats()["rejected_429"] == 1
+
+        release.set()
+        first_response = await asyncio.wait_for(first_r.read(), timeout=2)
+        assert first_response.startswith(b"HTTP/1.1 502")
+        first_w.close()
+        await first_w.wait_closed()
+        await _wait_for_stats(
+            proxy,
+            lambda s: s["active_connections"] == 0 and s["active_hosts"] == 0,
+        )
+    finally:
+        release.set()
+        if first_w is not None and not first_w.is_closing():
+            first_w.close()
+            await first_w.wait_closed()
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_header_count_cap_returns_431():
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, max_headers=2)
+    await proxy.start()
+    try:
+        payload = (
+            b"GET http://93.184.216.34/ HTTP/1.1\r\n"
+            b"X-A: 1\r\n"
+            b"X-B: 2\r\n"
+            b"X-C: 3\r\n"
+            b"\r\n"
+        )
+        response = await _exchange(asyncio.open_connection, proxy.port, payload)
+        assert response.startswith(b"HTTP/1.1 431")
+        assert proxy.stats()["rejected_431"] == 1
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_oversized_single_request_line_and_header_return_431():
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0)
+    await proxy.start()
+    try:
+        huge_request_line = b"GET http://93.184.216.34/" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n"
+        response = await _exchange(asyncio.open_connection, proxy.port, huge_request_line)
+        assert response.startswith(b"HTTP/1.1 431")
+
+        huge_header = (
+            b"GET http://93.184.216.34/ HTTP/1.1\r\n"
+            b"X-Long: " + b"b" * 70000 + b"\r\n\r\n"
+        )
+        response2 = await _exchange(asyncio.open_connection, proxy.port, huge_header)
+        assert response2.startswith(b"HTTP/1.1 431")
+        assert proxy.stats()["rejected_431"] == 2
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_total_header_bytes_cap_returns_431():
+    proxy = SSRFEgressProxy(
+        host="127.0.0.1",
+        port=0,
+        max_headers=100,
+        max_header_bytes=256,
+    )
+    await proxy.start()
+    try:
+        header_lines = b"".join(
+            f"X-H{i}: {'v' * 30}\r\n".encode("ascii") for i in range(10)
+        )
+        payload = (
+            b"GET http://93.184.216.34/ HTTP/1.1\r\n"
+            + header_lines
+            + b"\r\n"
+        )
+        response = await _exchange(asyncio.open_connection, proxy.port, payload)
+        assert response.startswith(b"HTTP/1.1 431")
+        assert proxy.stats()["rejected_431"] == 1
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_releases_slots_after_403_431_502(monkeypatch):
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, max_headers=1)
+    await proxy.start()
+    real_open_connection = asyncio.open_connection
+
+    async def fake_open_connection(host, port, **kwargs):
+        if host == "93.184.216.34":
+            raise ConnectionRefusedError("upstream down")
+        return await real_open_connection(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open_connection)
+    try:
+        r403 = await _exchange(
+            real_open_connection,
+            proxy.port,
+            b"CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        assert r403.startswith(b"HTTP/1.1 403")
+        await _wait_for_stats(
+            proxy,
+            lambda s: s["active_connections"] == 0 and s["active_hosts"] == 0,
+        )
+
+        r431 = await _exchange(
+            real_open_connection,
+            proxy.port,
+            b"GET http://93.184.216.34/ HTTP/1.1\r\nX-A: 1\r\nX-B: 2\r\n\r\n",
+        )
+        assert r431.startswith(b"HTTP/1.1 431")
+        await _wait_for_stats(
+            proxy,
+            lambda s: s["active_connections"] == 0 and s["active_hosts"] == 0,
+        )
+
+        r502 = await _exchange(
+            real_open_connection,
+            proxy.port,
+            b"GET http://93.184.216.34/ HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n",
+        )
+        assert r502.startswith(b"HTTP/1.1 502")
+        await _wait_for_stats(
+            proxy,
+            lambda s: s["active_connections"] == 0 and s["active_hosts"] == 0,
+        )
+        assert proxy.stats()["rejected_431"] == 1
+    finally:
+        await proxy.stop()

@@ -36,6 +36,11 @@ class Settings:
     max_queued_jobs_per_key: int = 50
     ssrf_pipe_idle_timeout_s: float = 60.0
     max_extract_items: int = 500
+    ssrf_proxy_max_connections: int = 64
+    ssrf_proxy_max_conns_per_host: int = 16
+    ssrf_proxy_max_headers: int = 100
+    ssrf_proxy_max_header_bytes: int = 65536
+    min_free_disk_bytes: int = 5_368_709_120
 
     @property
     def db_path(self) -> Path:
@@ -84,4 +89,9 @@ class Settings:
             max_queued_jobs_per_key=max(1, int(os.getenv("MAX_QUEUED_JOBS_PER_KEY", "50"))),
             ssrf_pipe_idle_timeout_s=max(1.0, float(os.getenv("SSRF_PIPE_IDLE_TIMEOUT_S", "60"))),
             max_extract_items=max(1, int(os.getenv("MAX_EXTRACT_ITEMS", "500"))),
+            ssrf_proxy_max_connections=max(1, int(os.getenv("SSRF_PROXY_MAX_CONNECTIONS", "64"))),
+            ssrf_proxy_max_conns_per_host=max(1, int(os.getenv("SSRF_PROXY_MAX_CONNS_PER_HOST", "16"))),
+            ssrf_proxy_max_headers=max(1, int(os.getenv("SSRF_PROXY_MAX_HEADERS", "100"))),
+            ssrf_proxy_max_header_bytes=max(1, int(os.getenv("SSRF_PROXY_MAX_HEADER_BYTES", "65536"))),
+            min_free_disk_bytes=max(0, int(os.getenv("MIN_FREE_DISK_BYTES", "5368709120"))),
         )

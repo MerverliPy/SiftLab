@@ -5,10 +5,43 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+
+def _normalize_url(url: str) -> str:
+    """Canonicalize scheme/host casing, default ports, and empty paths."""
+    try:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        hostname = (parts.hostname or "").lower()
+        if not scheme and not hostname:
+            return url
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        is_default_port = (scheme == "http" and port == 80) or (
+            scheme == "https" and port == 443
+        )
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        netloc = host if port is None or is_default_port else f"{host}:{port}"
+        path = parts.path or "/"
+        query = f"?{parts.query}" if parts.query else ""
+        return f"{scheme}://{netloc}{path}{query}"
+    except ValueError:
+        return url
+
+
+def _normalize_hostname(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 def _utc_now() -> str:
@@ -243,6 +276,68 @@ class SqliteJobStore:
                 "blocked": blocked,
                 "http_pct": http_pct,
             }
+
+    def gate_telemetry(self, days: int = 7) -> dict[str, Any]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT j.status, j.tier_used, j.url, j.created_at,
+                       COALESCE(k.name, 'admin_ui') AS client_name
+                FROM jobs j
+                LEFT JOIN api_keys k ON k.id = j.created_by_key_id
+                WHERE j.created_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            adaptive_relocations = conn.execute(
+                "SELECT COUNT(*) FROM extraction_results WHERE match_mode = 'adaptive_relocated'"
+            ).fetchone()[0]
+            adaptive_missing = conn.execute(
+                "SELECT COUNT(*) FROM extraction_results WHERE match_mode = 'missing'"
+            ).fetchone()[0]
+
+        by_status: Counter[str] = Counter()
+        by_tier: Counter[str] = Counter()
+        by_client: Counter[str] = Counter()
+        url_counts: Counter[str] = Counter()
+        burst_counts: Counter[tuple[str, str]] = Counter()
+
+        for row in rows:
+            by_status[row["status"]] += 1
+            by_tier[row["tier_used"] or "none"] += 1
+            by_client[row["client_name"]] += 1
+            url_counts[_normalize_url(row["url"])] += 1
+
+            hostname = _normalize_hostname(row["url"])
+            if hostname:
+                created_at = row["created_at"]
+                try:
+                    parsed = datetime.fromisoformat(created_at)
+                    if parsed.tzinfo is not None:
+                        parsed = parsed.astimezone(timezone.utc)
+                    day = parsed.date().isoformat()
+                except (TypeError, ValueError):
+                    day = str(created_at)[:10]
+                burst_counts[(hostname, day)] += 1
+
+        return {
+            "window_days": days,
+            "total_jobs": len(rows),
+            "by_status": dict(sorted(by_status.items())),
+            "by_tier": dict(sorted(by_tier.items())),
+            "by_client": dict(sorted(by_client.items())),
+            "repeated_urls": sum(1 for count in url_counts.values() if count >= 2),
+            "same_domain_burst_days": [
+                {"domain": domain, "day": day, "count": count}
+                for (domain, day), count in sorted(
+                    burst_counts.items(), key=lambda item: (item[0][1], item[0][0])
+                )
+                if count > 10
+            ],
+            "adaptive_relocations_total": int(adaptive_relocations),
+            "adaptive_missing_total": int(adaptive_missing),
+        }
 
     def claim_next_job(
         self, worker_id: str, lease_seconds: int = 90, now_iso: str | None = None

@@ -233,6 +233,17 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def api_list_jobs(limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
         return store.list_jobs(limit=min(limit, 200), status=status)
 
+    @app.get("/api/v1/stats", dependencies=[Depends(scope_dep("jobs:read"))])
+    async def api_stats() -> dict[str, Any]:
+        telemetry = await asyncio.to_thread(store.gate_telemetry)
+        disk = await asyncio.to_thread(artifacts.disk_usage)
+        return {
+            **telemetry,
+            "disk": disk,
+            "disk_low": disk["free_bytes"] < cfg.min_free_disk_bytes,
+            "ssrf_proxy": proxy.stats(),
+        }
+
     @app.get("/api/v1/jobs/{job_id}", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_get_job(job_id: str) -> dict[str, Any]:
         job = store.get_job(job_id)

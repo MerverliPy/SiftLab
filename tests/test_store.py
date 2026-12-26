@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -310,3 +311,125 @@ def test_count_active_jobs_for_key_counts_only_queued_and_running(tmp_path: Path
     assert store.count_active_jobs_for_key("key_a") == 2
     assert store.count_active_jobs_for_key("key_b") == 1
     assert store.count_active_jobs_for_key("key_missing") == 0
+
+
+def _age_job(db_path: Path, job_id: str, days: int) -> None:
+    old = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("UPDATE jobs SET created_at = ? WHERE id = ?", (old, job_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_gate_telemetry_windowed_status_tier_and_client_breakdowns(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+    raw, prefix, key_hash = generate_api_key()
+    key = store.create_api_key("ci-bot", prefix, key_hash, ["jobs:read", "jobs:write"])
+
+    j1 = store.create_job("https://example.com/a", created_by_key_id=key["id"])
+    store.finish_job(j1["id"], status="completed", tier_used="http")
+    j2 = store.create_job("https://example.com/b", created_by_key_id=key["id"])
+    store.finish_job(j2["id"], status="failed", tier_used="dynamic")
+    j3 = store.create_job("https://example.com/c", created_by_key_id=None)
+    store.finish_job(j3["id"], status="blocked", tier_used="dynamic")
+    j4 = store.create_job("https://example.com/d", created_by_key_id=None)
+    old = store.create_job("https://example.com/old", created_by_key_id=key["id"])
+    store.finish_job(old["id"], status="completed", tier_used="stealth")
+    _age_job(db_path, old["id"], days=8)
+
+    telemetry = store.gate_telemetry(days=7)
+
+    assert telemetry["window_days"] == 7
+    assert telemetry["total_jobs"] == 4
+    assert telemetry["by_status"] == {
+        "completed": 1,
+        "failed": 1,
+        "blocked": 1,
+        "queued": 1,
+    }
+    assert telemetry["by_tier"]["http"] == 1
+    assert telemetry["by_tier"]["dynamic"] == 2
+    assert sum(telemetry["by_tier"].values()) == 4
+    assert "stealth" not in telemetry["by_tier"]
+    assert telemetry["by_client"] == {"ci-bot": 2, "admin_ui": 2}
+    assert j4["status"] == "queued"
+
+
+def test_gate_telemetry_repeated_urls_and_same_domain_burst_normalization(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    for i in range(11):
+        store.create_job(f"https://Example.COM:443/items/{i}")
+    for i in range(10):
+        store.create_job(f"https://ten.example.com/items/{i}")
+
+    store.create_job("http://Dup.Example.ORG:80/dup")
+    store.create_job("http://dup.example.org/dup")
+    store.create_job("https://dup.example.org/unique")
+
+    for _ in range(11):
+        old = store.create_job("https://old.example.net/same")
+        _age_job(db_path, old["id"], days=8)
+
+    telemetry = store.gate_telemetry(days=7)
+
+    assert telemetry["total_jobs"] == 24
+    assert telemetry["repeated_urls"] == 1
+    assert telemetry["same_domain_burst_days"] == [
+        {"domain": "example.com", "day": today, "count": 11}
+    ]
+
+
+def test_gate_telemetry_adaptive_totals_and_no_key_secret_leakage(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+    raw_key, prefix, key_hash = generate_api_key()
+    key = store.create_api_key("adaptive-client", prefix, key_hash, ["jobs:read"])
+
+    current = store.create_job("https://example.com/list", created_by_key_id=key["id"])
+    store.save_extraction_records(
+        current["id"],
+        "prof_1",
+        [
+            {
+                "title": {"value": "A", "match_mode": "adaptive_relocated", "similarity": 0.8},
+                "price": {"value": "1", "match_mode": "direct", "similarity": 1.0},
+            },
+            {
+                "title": {"value": "B", "match_mode": "adaptive_relocated", "similarity": 0.9},
+                "price": {"value": None, "match_mode": "missing", "similarity": 0.0},
+            },
+        ],
+    )
+    old = store.create_job("https://example.com/old-list", created_by_key_id=key["id"])
+    store.save_extraction_records(
+        old["id"],
+        "prof_1",
+        [
+            {
+                "title": {"value": "Old", "match_mode": "adaptive_relocated", "similarity": 0.7},
+                "price": {"value": None, "match_mode": "missing", "similarity": 0.0},
+            }
+        ],
+    )
+    _age_job(db_path, old["id"], days=8)
+
+    telemetry = store.gate_telemetry(days=7)
+    serialized = json.dumps(telemetry)
+
+    assert telemetry["total_jobs"] == 1
+    assert telemetry["by_client"] == {"adaptive-client": 1}
+    assert telemetry["adaptive_relocations_total"] == 3
+    assert telemetry["adaptive_missing_total"] == 2
+    assert raw_key not in serialized
+    assert key_hash not in serialized
+    assert prefix not in serialized
+    assert "key_hash" not in serialized

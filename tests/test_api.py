@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from app.artifacts import FileArtifactStore
-from app.auth import generate_api_key
+from app.auth import generate_api_key, hash_api_key
 from app.config import Settings
 from app.main import create_app
 from app.store import SqliteJobStore
@@ -461,3 +462,117 @@ def test_ui_create_job_returns_507_html_when_disk_low(tmp_path: Path, monkeypatc
     assert "Insufficient free disk space under /data" in resp.text
     assert checks == [cfg.min_free_disk_bytes]
     assert SqliteJobStore(cfg.db_path).list_jobs(limit=10) == []
+
+
+def test_stats_endpoint_requires_auth_and_returns_telemetry_disk_and_proxy(tmp_path: Path, monkeypatch):
+    cfg = replace(_make_settings(tmp_path), min_free_disk_bytes=250)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    assert client.get("/api/v1/stats").status_code == 401
+    assert client.get(
+        "/api/v1/stats", headers={"Authorization": "Bearer sfl_invalid"}
+    ).status_code == 401
+    assert client.get(
+        "/api/v1/stats", headers={"Authorization": "Token nope"}
+    ).status_code == 401
+
+    client.post("/login", data={"password": "test-password"})
+    key_resp = client.post(
+        "/api/v1/keys", data={"name": "stats-reader", "scopes": ["jobs:read"]}
+    )
+    assert key_resp.status_code == 201
+    key = key_resp.json()
+    raw_key = key["raw_key"]
+    client.cookies.clear()
+
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("https://example.com/stats", created_by_key_id=key["id"])
+    store.save_extraction_records(
+        job["id"],
+        None,
+        [
+            {
+                "title": {"value": "X", "match_mode": "adaptive_relocated", "similarity": 0.85},
+                "price": {"value": None, "match_mode": "missing", "similarity": 0.0},
+            }
+        ],
+    )
+
+    disk_calls: list[int] = []
+    disk_state = {
+        "used_bytes": 100,
+        "free_bytes": 200,
+        "total_bytes": 300,
+    }
+
+    def fake_disk_usage(self: FileArtifactStore) -> dict[str, int]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("disk_usage must be offloaded with asyncio.to_thread")
+        disk_calls.append(1)
+        return dict(disk_state)
+
+    monkeypatch.setattr(FileArtifactStore, "disk_usage", fake_disk_usage, raising=False)
+
+    gate_calls: list[int] = []
+    original_gate_telemetry = SqliteJobStore.gate_telemetry
+
+    def checked_gate_telemetry(self: SqliteJobStore, days: int = 7):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("gate_telemetry must be offloaded with asyncio.to_thread")
+        gate_calls.append(days)
+        return original_gate_telemetry(self, days)
+
+    monkeypatch.setattr(
+        SqliteJobStore, "gate_telemetry", checked_gate_telemetry, raising=False
+    )
+
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    resp = client.get("/api/v1/stats", headers=headers)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert disk_calls == [1]
+    assert gate_calls == [7]
+    assert body["window_days"] == 7
+    assert body["total_jobs"] == 1
+    assert body["by_status"] == {"queued": 1}
+    assert body["by_tier"] == {"none": 1}
+    assert body["by_client"] == {"stats-reader": 1}
+    assert body["repeated_urls"] == 0
+    assert body["same_domain_burst_days"] == []
+    assert body["adaptive_relocations_total"] == 1
+    assert body["adaptive_missing_total"] == 1
+    assert body["disk"] == disk_state
+    assert body["disk_low"] is True
+    assert body["ssrf_proxy"]["active_connections"] == 0
+    assert body["ssrf_proxy"]["max_connections"] == cfg.ssrf_proxy_max_connections
+    assert body["ssrf_proxy"]["rejected_429"] == 0
+    assert body["ssrf_proxy"]["rejected_431"] == 0
+
+    # Threshold is evaluated against the live disk_usage payload, not hard-coded.
+    disk_state["free_bytes"] = 500
+    resp_ok = client.get("/api/v1/stats", headers=headers)
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["disk_low"] is False
+    assert gate_calls == [7, 7]
+
+    # No raw key, key hash/prefix, or server secrets may appear in the JSON.
+    key_record = store.lookup_api_key(hash_api_key(raw_key))
+    assert key_record is not None
+    raw_json = json.dumps([body, resp_ok.json()])
+    assert raw_key not in raw_json
+    assert key_record["key_hash"] not in raw_json
+    assert key_record["key_prefix"] not in raw_json
+    assert "key_hash" not in raw_json
+    assert "test-password" not in raw_json
+    assert "test-secret-key" not in raw_json
+    assert "test-worker-token" not in raw_json

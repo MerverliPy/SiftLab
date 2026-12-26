@@ -2,6 +2,14 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.2.2] - 2026-12-26
+
+### Fixed
+- **Auto-Mode Required-Selector Escalation (`app/runner.py`):** Wired `_has_missing_required_selector()` (read-only `extract_records(..., max_items=1, adaptive_dir=None, auto_save=False)` offloaded via `asyncio.to_thread()`) into `classify_fetch_outcome()` instead of hardcoded `False`. In `auto` mode, Tier 1 (`http`) now escalates cleanly to Tier 2 (`dynamic` Playwright) with `escalation_reason: "required_selector_missing"` when any `required: true` selector (single-record or repeating `item_selector`) fails to match.
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations; rollback to `v0.2.1` requires only re-pinning `SIFTLAB_VERSION=v0.2.1` and running `docker compose up -d`.
+
 ## [0.2.1] - 2026-12-26
 
 ### Added

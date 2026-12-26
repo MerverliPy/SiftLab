@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from app.artifacts import FileArtifactStore
+from app.artifacts import DISK_LOW_ERROR, FileArtifactStore
 from app.browser_client import BrowserWorkerBusyError, BrowserWorkerUnavailableError
 from app.config import Settings
 from app.escalation import classify_fetch_outcome
@@ -389,6 +389,27 @@ class JobRunner:
 
         # Offload CPU-bound parsing & Markdown generation to bounded ProcessPoolExecutor
         if final_html:
+            has_space = await asyncio.to_thread(
+                self.artifacts.has_free_space, self.settings.min_free_disk_bytes
+            )
+            if not has_space:
+                await asyncio.to_thread(
+                    self.artifacts.sweep_expired,
+                    self.settings.artifact_retention_days,
+                )
+                has_space = await asyncio.to_thread(
+                    self.artifacts.has_free_space, self.settings.min_free_disk_bytes
+                )
+            if not has_space:
+                self.store.finish_job(
+                    job_id,
+                    status="failed",
+                    tier_used=final_tier,
+                    http_status=final_status_code,
+                    duration_ms=total_ms,
+                    error_summary=DISK_LOW_ERROR,
+                )
+                return
             self.artifacts.save_text(job_id, "raw.html", final_html)
             loop = asyncio.get_running_loop()
             if self._pool is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 
@@ -396,3 +397,67 @@ def test_html_job_detail_repeating_and_profile_lab_item_selector_inputs(tmp_path
     lab_page = client.get(f"/lab?job_id={single_job['id']}")
     assert lab_page.status_code == 200
     assert 'name="item_selector"' in lab_page.text
+
+
+def test_api_create_job_returns_507_when_disk_low(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    checks: list[int] = []
+
+    def fake_has_free_space(self: FileArtifactStore, min_free_bytes: int) -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("has_free_space must be offloaded with asyncio.to_thread")
+        checks.append(min_free_bytes)
+        return False
+
+    monkeypatch.setattr(FileArtifactStore, "has_free_space", fake_has_free_space, raising=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    resp = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com/api", "mode": "http"},
+    )
+    assert resp.status_code == 507
+    assert resp.json() == {"detail": "Insufficient free disk space under /data"}
+    assert checks == [cfg.min_free_disk_bytes]
+    assert SqliteJobStore(cfg.db_path).list_jobs(limit=10) == []
+
+
+def test_ui_create_job_returns_507_html_when_disk_low(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    checks: list[int] = []
+
+    def fake_has_free_space(self: FileArtifactStore, min_free_bytes: int) -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("has_free_space must be offloaded with asyncio.to_thread")
+        checks.append(min_free_bytes)
+        return False
+
+    monkeypatch.setattr(FileArtifactStore, "has_free_space", fake_has_free_space, raising=False)
+    client = TestClient(app)
+    login = client.post(
+        "/login",
+        data={"password": "test-password"},
+        follow_redirects=False,
+    )
+    assert login.status_code == 303
+
+    resp = client.post(
+        "/ui/jobs",
+        data={"url": "https://example.com/ui", "mode": "http"},
+    )
+    assert resp.status_code == 507
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "Insufficient free disk space under /data" in resp.text
+    assert checks == [cfg.min_free_disk_bytes]
+    assert SqliteJobStore(cfg.db_path).list_jobs(limit=10) == []

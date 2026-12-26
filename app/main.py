@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import sqlite3
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from app import __version__
-from app.artifacts import FileArtifactStore
+from app.artifacts import DISK_LOW_ERROR, FileArtifactStore
 from app.auth import (
     VALID_SCOPES,
     create_session_token,
@@ -94,6 +95,10 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         port=cfg.ssrf_proxy_port,
         allow_private=cfg.allow_private_networks,
         idle_timeout_s=cfg.ssrf_pipe_idle_timeout_s,
+        max_connections=cfg.ssrf_proxy_max_connections,
+        max_conns_per_host=cfg.ssrf_proxy_max_conns_per_host,
+        max_headers=cfg.ssrf_proxy_max_headers,
+        max_header_bytes=cfg.ssrf_proxy_max_header_bytes,
     )
     runner = JobRunner(
         settings=cfg,
@@ -203,6 +208,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         body: JobCreateRequest,
         auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
     ) -> dict[str, Any]:
+        if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
+            raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
         if auth["role"] == "api_key":
             active = store.count_active_jobs_for_key(auth["id"])
             if active >= cfg.max_queued_jobs_per_key:
@@ -423,6 +430,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     ) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
+        if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
+            return HTMLResponse(
+                f"<div class='text-rose-400 text-sm p-2'>{DISK_LOW_ERROR}</div>",
+                status_code=507,
+            )
         try:
             await async_validate_and_pin_host(url, allow_private=cfg.allow_private_networks)
         except SSRFBlockedError as exc:

@@ -8,9 +8,12 @@ import inspect
 import io
 import json
 import sqlite3
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import app.artifacts as artifacts_module
 import app.runner as runner_module
 from app.artifacts import FileArtifactStore
 from app.config import Settings
@@ -390,3 +393,191 @@ async def test_single_record_profile_keeps_legacy_row_and_exports(tmp_path: Path
     finished = store.get_job(job["id"])
     assert finished is not None
     assert finished["status"] == "completed"
+
+
+def test_file_artifact_store_disk_usage_and_threshold(tmp_path: Path, monkeypatch):
+    artifacts = FileArtifactStore(tmp_path / "artifacts")
+
+    real_usage = artifacts.disk_usage()
+    assert set(real_usage) == {"used_bytes", "free_bytes", "total_bytes"}
+    for key in ("used_bytes", "free_bytes", "total_bytes"):
+        assert isinstance(real_usage[key], int)
+        assert real_usage[key] >= 0
+
+    fake_usage = SimpleNamespace(total=1000, used=400, free=600)
+    monkeypatch.setattr(
+        artifacts_module.shutil,
+        "disk_usage",
+        lambda path: fake_usage,
+    )
+
+    assert artifacts.disk_usage() == {
+        "used_bytes": 400,
+        "free_bytes": 600,
+        "total_bytes": 1000,
+    }
+    assert artifacts.has_free_space(600) is True
+    assert artifacts.has_free_space(601) is False
+
+
+async def test_runner_sweeps_once_and_recovers_when_disk_frees_space(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    job = store.create_job("https://example.com/recover", mode="http")
+    html = "<html><body><h1>Recovered</h1></body></html>"
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": html,
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    loop_thread = threading.get_ident()
+    calls = {"has_free": 0, "sweep": 0}
+
+    def fake_has_free_space(min_free_bytes: int) -> bool:
+        assert min_free_bytes == settings.min_free_disk_bytes
+        assert threading.get_ident() != loop_thread
+        calls["has_free"] += 1
+        return calls["has_free"] > 1
+
+    def fake_sweep_expired(retention_days: int) -> int:
+        assert retention_days == settings.artifact_retention_days
+        assert threading.get_ident() != loop_thread
+        calls["sweep"] += 1
+        return 1
+
+    monkeypatch.setattr(artifacts, "has_free_space", fake_has_free_space, raising=False)
+    monkeypatch.setattr(artifacts, "sweep_expired", fake_sweep_expired)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["error_summary"] is None
+    assert calls == {"has_free": 2, "sweep": 1}
+    assert artifacts.read_text(job["id"], "raw.html") == html
+
+
+async def test_runner_fails_cleanly_when_disk_stays_low(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    job = store.create_job("https://example.com/full", mode="http")
+    html = "<html><body><h1>Too Full</h1></body></html>"
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": html,
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    loop_thread = threading.get_ident()
+    calls = {"has_free": 0, "sweep": 0}
+
+    def fake_has_free_space(min_free_bytes: int) -> bool:
+        assert min_free_bytes == settings.min_free_disk_bytes
+        assert threading.get_ident() != loop_thread
+        calls["has_free"] += 1
+        return False
+
+    def fake_sweep_expired(retention_days: int) -> int:
+        assert retention_days == settings.artifact_retention_days
+        assert threading.get_ident() != loop_thread
+        calls["sweep"] += 1
+        return 0
+
+    monkeypatch.setattr(artifacts, "has_free_space", fake_has_free_space, raising=False)
+    monkeypatch.setattr(artifacts, "sweep_expired", fake_sweep_expired)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "failed"
+    assert finished["error_summary"] == "Insufficient free disk space under /data"
+    assert calls == {"has_free": 2, "sweep": 1}
+    for filename in ("raw.html", "content.md", "result.json", "result.csv"):
+        assert artifacts.read_text(job["id"], filename) is None
+
+
+async def test_runner_normal_job_succeeds_without_sweep_when_space_sufficient(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    job = store.create_job("https://example.com/normal", mode="http")
+    html = "<html><body><h1>Normal</h1></body></html>"
+
+    async def fake_fetch(
+        url: str,
+        proxy_url: str | None,
+        allow_private: bool,
+        timeout_s: float,
+        max_bytes: int = 10_485_760,
+    ) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": html,
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+
+    loop_thread = threading.get_ident()
+    calls = {"has_free": 0, "sweep": 0}
+
+    def fake_has_free_space(min_free_bytes: int) -> bool:
+        assert threading.get_ident() != loop_thread
+        calls["has_free"] += 1
+        return True
+
+    def fake_sweep_expired(retention_days: int) -> int:
+        calls["sweep"] += 1
+        return 0
+
+    monkeypatch.setattr(artifacts, "has_free_space", fake_has_free_space, raising=False)
+    monkeypatch.setattr(artifacts, "sweep_expired", fake_sweep_expired)
+
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert calls == {"has_free": 1, "sweep": 0}
+    assert artifacts.read_text(job["id"], "raw.html") == html

@@ -8,11 +8,24 @@ import tempfile
 import time
 from pathlib import Path
 
+DISK_LOW_ERROR = "Insufficient free disk space under /data"
+
 
 class FileArtifactStore:
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def disk_usage(self) -> dict[str, int]:
+        usage = shutil.disk_usage(self.base_dir)
+        return {
+            "used_bytes": int(usage.used),
+            "free_bytes": int(usage.free),
+            "total_bytes": int(usage.total),
+        }
+
+    def has_free_space(self, min_free_bytes: int) -> bool:
+        return self.disk_usage()["free_bytes"] >= min_free_bytes
 
     def _job_dir(self, job_id: str) -> Path:
         safe = "".join(ch for ch in job_id if ch.isalnum() or ch in {"_", "-"})

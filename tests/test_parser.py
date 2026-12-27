@@ -9,6 +9,7 @@ import os
 import time
 from pathlib import Path
 
+import app.parser as parser_module
 from app.artifacts import FileArtifactStore
 from app.parser import extract_fields, extract_records, html_to_markdown, render_csv, render_json
 
@@ -398,3 +399,71 @@ def test_artifact_store_atomic_write_and_retention_sweep(tmp_path: Path):
     assert deleted == 1
     assert store.read_text("job_old", "content.md") is None
     assert store.read_text("job_keep", "content.md") == "# Keep"
+
+
+def test_adaptive_relocation_rejects_empty_candidate_text(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    selectors = [
+        {"name": "headline", "selector": "h1.hero", "type": "css", "adaptive": True, "required": True},
+    ]
+    original_html = '<html><body><div class="box"><h1 class="hero">Welcome Home</h1></div></body></html>'
+    first = extract_fields(
+        html=original_html,
+        selectors=selectors,
+        profile_key="empty-cand-test",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert first["headline"]["match_mode"] == "direct"
+    assert first["headline"]["value"] == "Welcome Home"
+
+    # Redesign removes .hero and leaves only an empty <h1> inside a similar container
+    empty_html = '<html><body><div class="box"><h1>   </h1></div></body></html>'
+    second = extract_fields(
+        html=empty_html,
+        selectors=selectors,
+        profile_key="empty-cand-test",
+        adaptive_dir=adaptive_dir,
+        auto_save=False,
+    )
+    assert second["headline"]["match_mode"] == "missing"
+    assert second["headline"]["value"] is None
+
+
+def test_xpath_element_preserves_fingerprint_metadata_and_text_skips_save(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    selectors = [
+        {"name": "price", "selector": "//div[@class='pricing']/span", "type": "xpath", "adaptive": True, "required": True},
+        {"name": "label", "selector": "//div[@class='pricing']/span/text()", "type": "xpath", "adaptive": True, "required": False},
+    ]
+    html = (
+        '<html><body><div class="pricing">'
+        '<span id="item-price" data-testid="price-val">$49.00</span>'
+        "</div></body></html>"
+    )
+    res = extract_fields(
+        html=html,
+        selectors=selectors,
+        profile_key="xpath-meta",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert res["price"]["value"] == "$49.00"
+    assert res["price"]["match_mode"] == "direct"
+    assert res["label"]["value"] == "$49.00"
+    assert res["label"]["match_mode"] == "direct"
+
+    fp_data = json.loads((adaptive_dir / "xpath-meta.json").read_text(encoding="utf-8"))
+    # Real XPath element preserves tag, id, data-testid, and parent metadata
+    assert fp_data["price"]["tag"] == "span"
+    assert fp_data["price"]["attrs"]["id"] == "item-price"
+    assert fp_data["price"]["attrs"]["data-testid"] == "price-val"
+    assert fp_data["price"]["parent_tag"] == "div"
+    assert fp_data["price"]["parent_classes"] == ["pricing"]
+    # Pure string XPath match must NOT save a synthetic <span> fingerprint
+    assert "label" not in fp_data
+
+
+def test_parser_does_not_keep_dead_scrapling_adaptor_import():
+    assert not hasattr(parser_module, "_ScraplingAdaptor")
+

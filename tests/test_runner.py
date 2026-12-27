@@ -784,3 +784,65 @@ async def test_explicit_http_mode_does_not_escalate_on_missing_required_selector
     assert finished["status"] == "completed"
     assert finished["tier_used"] == "http"
 
+
+async def test_auto_mode_escalates_when_required_selector_value_is_whitespace_only(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="whitespace-req",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "price", "selector": ".price", "type": "css", "adaptive": False, "required": True},
+        ],
+    )
+    job = store.create_job("https://example.com/ws", mode="auto", profile_id=profile["id"])
+
+    shell_html = (
+        "<html><body><h1>Widget</h1>"
+        "<p>Plenty of visible text so is_js_shell does not trigger here on length alone.</p>"
+        '<span class="price">   </span></body></html>'
+    )
+    rendered_html = '<html><body><h1>Widget</h1><span class="price">$29.99</span></body></html>'
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": shell_html, "duration_ms": 10}
+
+    class _DynamicBrowserClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def health(self) -> dict[str, Any]:
+            return {"status": "online"}
+
+        async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append(kwargs["tier"])
+            return {
+                "ok": True,
+                "status_code": 200,
+                "final_url": kwargs["url"],
+                "html": rendered_html,
+                "duration_ms": 25,
+            }
+
+        async def cancel(self, job_id: str) -> bool:
+            return True
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    browser = _DynamicBrowserClient()
+    runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "dynamic"
+    assert browser.calls == ["dynamic"]
+    attempts = store.get_attempts(job["id"])
+    assert attempts[0]["escalation_reason"] == "required_selector_missing"
+
+

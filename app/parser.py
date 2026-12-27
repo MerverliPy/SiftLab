@@ -9,12 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
+from lxml import html as lxml_html
 from markdownify import markdownify as md_convert
-
-try:  # Use Scrapling's adaptive engine when installed (Docker / full install)
-    from scrapling import Adaptor as _ScraplingAdaptor  # type: ignore
-except Exception:  # pragma: no cover
-    _ScraplingAdaptor = None
 
 
 def _fingerprint_element(el: Any) -> dict[str, Any]:
@@ -55,6 +51,8 @@ def _similarity_score(fp: dict[str, Any], candidate: Any) -> float:
     # Text overlap
     fp_text = fp.get("text", "").strip().lower()
     cand_text = candidate.get_text(" ", strip=True).lower()
+    if fp_text and not cand_text:
+        return 0.0
     if fp_text:
         max_score += 0.20
         if cand_text == fp_text:
@@ -97,10 +95,11 @@ def _load_fingerprint_state(
     return fp_path, (_load_fingerprints(fp_path) if fp_path else {})
 
 
-def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> Any | None:
+def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[Any | None, bool, dict[str, Any] | None]:
+    """Return (matched_element, can_fingerprint, parent_meta_override)."""
     sel_type = (sel_type or "css").lower()
     if sel_type == "css":
-        return soup.select_one(selector)
+        return soup.select_one(selector), True, None
     if sel_type == "text":
         needle = selector.lower()
         for el in soup.find_all(True):
@@ -109,24 +108,29 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> Any | N
                     needle in child.get_text(" ", strip=True).lower()
                     for child in el.find_all(True, recursive=False)
                 ):
-                    return el
-        return None
+                    return el, True, None
+        return None, False, None
     if sel_type == "xpath":
-        # Lightweight lxml XPath support
-        from lxml import html as lxml_html
-
         tree = lxml_html.fromstring(str(soup))
         matches = tree.xpath(selector)
         if not matches:
-            return None
+            return None, False, None
         first = matches[0]
         if isinstance(first, str):
-            wrapper = BeautifulSoup(f"<span>{first}</span>", "lxml")
-            return wrapper.find("span")
-        txt = first.text_content().strip()
-        wrapper = BeautifulSoup(f"<span>{txt}</span>", "lxml")
-        return wrapper.find("span")
-    return None
+            wrapper = BeautifulSoup(f"<span>{first}</span>", "html.parser")
+            return wrapper.find("span"), False, None
+        parent = first.getparent()
+        parent_meta = None
+        if parent is not None and isinstance(parent.tag, str):
+            parent_cls = parent.get("class", "").split()
+            parent_meta = {
+                "parent_tag": parent.tag,
+                "parent_classes": sorted(parent_cls),
+            }
+        wrapper = BeautifulSoup(lxml_html.tostring(first, encoding="unicode"), "html.parser")
+        el = wrapper.find(True)
+        return el, el is not None, parent_meta
+    return None, False, None
 
 
 def _extract_from_root(
@@ -145,7 +149,7 @@ def _extract_from_root(
         sel_type = spec.get("type", "css")
         adaptive = bool(spec.get("adaptive", True))
 
-        matched = _select_direct(root, selector, sel_type)
+        matched, can_fp, parent_meta = _select_direct(root, selector, sel_type)
         if matched is not None:
             value = matched.get_text(" ", strip=True)
             results[name] = {
@@ -153,8 +157,11 @@ def _extract_from_root(
                 "match_mode": "direct",
                 "similarity": 1.0,
             }
-            if adaptive and allow_save:
-                fingerprints[name] = _fingerprint_element(matched)
+            if adaptive and allow_save and can_fp:
+                fp = _fingerprint_element(matched)
+                if parent_meta:
+                    fp.update(parent_meta)
+                fingerprints[name] = fp
                 fp_changed = True
             continue
 
@@ -214,8 +221,6 @@ def _select_item_containers(
     if limit == 0:
         return []
     if (item_selector_type or "css").lower() == "xpath":
-        from lxml import html as lxml_html
-
         tree = lxml_html.fromstring(html)
         containers: list[Any] = []
         for node in tree.xpath(item_selector):

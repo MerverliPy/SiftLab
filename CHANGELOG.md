@@ -2,6 +2,17 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.2.3] - 2026-12-26
+
+### Fixed
+- **Empty-Candidate Adaptive Relocation (`app/parser.py`):** Guarded `cand_text` in `_similarity_score()` so empty/whitespace-only elements no longer match non-empty fingerprints via substring check and silently relocate missing fields to `""`.
+- **XPath Fingerprint Preservation (`app/parser.py`):** Real XPath element matches now preserve actual tag, attributes (`id`, `data-testid`, `aria-label`, etc.), and parent tag/class metadata instead of wrapping text in a synthetic `<span>`; pure string XPath matches skip adaptive fingerprint saves to prevent poisoning.
+- **Dead Import Cleanup (`app/parser.py`):** Removed unused `_ScraplingAdaptor` module-level import and hoisted `lxml.html` import to top level.
+- **Whitespace-Only Required Selectors (`app/runner.py`):** `_has_missing_required_selector()` now treats empty or whitespace-only values as missing so `auto` mode escalates from `http` to `dynamic` Playwright.
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations; rollback to `v0.2.2` requires only re-pinning `SIFTLAB_VERSION=v0.2.2` and running `docker compose up -d`.
+
 ## [0.2.2] - 2026-12-26
 
 ### Fixed

@@ -46,7 +46,8 @@ def _has_missing_required_selector(
     first = records[0]
     for name in required_names:
         field = first.get(name)
-        if not field or field.get("match_mode") == "missing" or field.get("value") is None:
+        val = field.get("value") if field else None
+        if not field or field.get("match_mode") == "missing" or val is None or not str(val).strip():
             return True
     return False
 

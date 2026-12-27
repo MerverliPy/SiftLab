@@ -637,7 +637,11 @@ async def test_auto_mode_escalates_to_dynamic_when_repeating_required_selector_m
         async def cancel(self, job_id: str) -> bool:
             return True
 
+    async def fake_validate(url: str, allow_private: bool) -> None:
+        return None
+
     monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    monkeypatch.setattr(runner_module, "async_validate_and_pin_host", fake_validate)
     browser = _DynamicBrowserClient()
     runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
     await runner._execute_job(job)
@@ -703,7 +707,11 @@ async def test_auto_mode_escalates_to_dynamic_when_single_required_selector_miss
         async def cancel(self, job_id: str) -> bool:
             return True
 
+    async def fake_validate(url: str, allow_private: bool) -> None:
+        return None
+
     monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    monkeypatch.setattr(runner_module, "async_validate_and_pin_host", fake_validate)
     browser = _DynamicBrowserClient()
     runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
     await runner._execute_job(job)
@@ -832,7 +840,11 @@ async def test_auto_mode_escalates_when_required_selector_value_is_whitespace_on
         async def cancel(self, job_id: str) -> bool:
             return True
 
+    async def fake_validate(url: str, allow_private: bool) -> None:
+        return None
+
     monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    monkeypatch.setattr(runner_module, "async_validate_and_pin_host", fake_validate)
     browser = _DynamicBrowserClient()
     runner = JobRunner(settings, store, artifacts, browser, proxy_url=None)
     await runner._execute_job(job)

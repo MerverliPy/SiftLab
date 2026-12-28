@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 ALLOWED_SCHEMES = {"http", "https"}
+DEFAULT_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
 TOO_MANY_REQUESTS_MESSAGE = "Too Many Requests"
 HEADER_TOO_LARGE_MESSAGE = "Request Header Fields Too Large"
 
@@ -68,8 +69,9 @@ def validate_and_pin_host(
     url_or_host: str,
     allow_private: bool = False,
     resolver: Callable[[str, int], list[str]] | None = None,
+    allowed_ports: frozenset[int] | None = None,
 ) -> PinnedTarget:
-    """Validate URL scheme, resolve DNS once, check every IP, and return one pinned IP."""
+    """Validate URL scheme, port, resolve DNS once, check every IP, and return one pinned IP."""
     if "://" in url_or_host:
         parsed = urlsplit(url_or_host)
         scheme = parsed.scheme.lower()
@@ -78,7 +80,10 @@ def validate_and_pin_host(
         host = parsed.hostname
         if not host:
             raise SSRFBlockedError("URL is missing a hostname")
-        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            raise SSRFBlockedError(f"Invalid URL port: {exc}") from exc
     else:
         scheme = "connect"
         host_part, sep, port_str = url_or_host.rpartition(":")
@@ -88,6 +93,12 @@ def validate_and_pin_host(
         else:
             host = url_or_host.strip("[]")
             port = 443
+
+    if not (1 <= port <= 65535):
+        raise SSRFBlockedError(f"Disallowed destination port: {port}")
+    effective_ports = allowed_ports if allowed_ports is not None else (None if allow_private else DEFAULT_ALLOWED_PORTS)
+    if effective_ports is not None and port not in effective_ports:
+        raise SSRFBlockedError(f"Disallowed destination port: {port}")
 
     # Fast path for IP literals
     try:
@@ -120,6 +131,7 @@ async def async_validate_and_pin_host(
     url_or_host: str,
     allow_private: bool = False,
     resolver: Callable[[str, int], list[str]] | None = None,
+    allowed_ports: frozenset[int] | None = None,
 ) -> PinnedTarget:
     """Offload blocking DNS resolution and pinning to a worker thread."""
     return await asyncio.to_thread(
@@ -127,6 +139,7 @@ async def async_validate_and_pin_host(
         url_or_host,
         allow_private=allow_private,
         resolver=resolver,
+        allowed_ports=allowed_ports,
     )
 
 
@@ -194,11 +207,13 @@ class SSRFEgressProxy:
         max_conns_per_host: int = 16,
         max_headers: int = 100,
         max_header_bytes: int = 65536,
+        allowed_ports: frozenset[int] | None = None,
     ) -> None:
         self.host = host
         self._requested_port = port
         self.port = port
         self.allow_private = allow_private
+        self.allowed_ports = allowed_ports
         self.idle_timeout_s = idle_timeout_s
         self.max_connections = max_connections
         self.max_conns_per_host = max_conns_per_host
@@ -302,7 +317,11 @@ class SSRFEgressProxy:
                 headers.append(line)
 
             try:
-                pinned = await async_validate_and_pin_host(target, allow_private=self.allow_private)
+                pinned = await async_validate_and_pin_host(
+                    target,
+                    allow_private=self.allow_private,
+                    allowed_ports=self.allowed_ports,
+                )
             except SSRFBlockedError as exc:
                 await self._send_error(writer, 403, f"SSRF Blocked: {exc}")
                 return

@@ -1,0 +1,248 @@
+"""TDD tests for worker health status, browser response byte cap, bounded artifact slicing, and soak_check."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import browser_worker.worker_proc as worker_proc_module
+import scripts.soak_check as soak_check_module
+from app.artifacts import FileArtifactStore
+from app.browser_client import HttpBrowserClient
+from app.config import Settings
+from app.main import create_app
+from app.store import SqliteJobStore
+from browser_worker.worker_proc import SubprocessRegistry
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path,
+        admin_password="test-password",
+        session_secret="test-secret-key",
+        internal_worker_token="test-worker-token",
+        browser_worker_url="http://127.0.0.1:65500",
+        http_concurrency=4,
+        browser_concurrency=2,
+        app_http_timeout_s=55.0,
+        worker_hard_deadline_s=45.0,
+        allow_private_networks=False,
+        ssrf_proxy_port=0,
+        artifact_retention_days=30,
+        lease_duration_s=90,
+        poll_interval_s=0.2,
+        process_pool_workers=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_browser_client_health_reports_online_not_overwritten_by_worker_ok(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/health"
+        return httpx.Response(
+            200,
+            json={
+                "status": "ok",
+                "active_browsers": 1,
+                "max_browsers": 2,
+                "requests_served": 5,
+                "rss_mb": 42.5,
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def mock_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", mock_async_client)
+    client = HttpBrowserClient(base_url="http://browser-worker:8001", worker_token="tok")
+    health = await client.health()
+    assert health["status"] == "online"
+    assert health["active_browsers"] == 1
+    assert health["max_browsers"] == 2
+
+
+@pytest.mark.asyncio
+async def test_browser_worker_enforces_max_response_bytes(monkeypatch):
+    huge_child_script = (
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "html = 'x' * 5000\n"
+        "max_bytes = req.get('max_response_bytes')\n"
+        "if max_bytes and len(html.encode('utf-8')) > max_bytes:\n"
+        "    out = {'ok': False, 'status_code': 200, 'final_url': req['url'], 'html': '', 'duration_ms': 1, 'error': 'Response exceeded max_browser_response_bytes'}\n"
+        "else:\n"
+        "    out = {'ok': True, 'status_code': 200, 'final_url': req['url'], 'html': html, 'duration_ms': 1}\n"
+        "sys.stdout.write(json.dumps(out))\n"
+    )
+    monkeypatch.setattr(worker_proc_module, "_CHILD_SCRIPT", huge_child_script)
+
+    reg = SubprocessRegistry()
+    res = await reg.run_fetch(
+        job_id="job_big",
+        url="https://example.com/huge",
+        tier="dynamic",
+        deadline_ms=5000,
+        max_response_bytes=1024,
+    )
+    assert res["ok"] is False
+    assert "max_browser_response_bytes" in (res.get("error") or "")
+    assert res["html"] == ""
+
+
+@pytest.mark.asyncio
+async def test_browser_worker_enforces_stdout_cap_even_if_child_ignores_limit(monkeypatch):
+    rogue_child_script = (
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "sys.stdout.write('A' * 20000)\n"
+    )
+    monkeypatch.setattr(worker_proc_module, "_CHILD_SCRIPT", rogue_child_script)
+
+    reg = SubprocessRegistry()
+    res = await reg.run_fetch(
+        job_id="job_rogue",
+        url="https://example.com/rogue",
+        tier="dynamic",
+        deadline_ms=5000,
+        max_response_bytes=1024,
+    )
+    assert res["ok"] is False
+    assert "max_browser_response_bytes" in (res.get("error") or "")
+
+
+def test_artifact_read_slice_and_api_offloads_without_loading_full_file(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/slice", mode="http")
+    artifacts.save_text(job["id"], "content.md", "0123456789ABCDEF")
+
+    # Direct unit test of read_slice
+    chunk, total, truncated = artifacts.read_slice(job["id"], "content.md", offset=4, max_bytes=6)
+    assert chunk == b"456789"
+    assert total == 16
+    assert truncated is True
+
+    chunk_end, total_end, trunc_end = artifacts.read_slice(job["id"], "content.md", offset=10, max_bytes=10)
+    assert chunk_end == b"ABCDEF"
+    assert total_end == 16
+    assert trunc_end is False
+
+    # Verify API uses read_slice offloaded via asyncio.to_thread and never calls read_text
+    slice_calls: list[tuple[int, int | None]] = []
+    real_read_slice = FileArtifactStore.read_slice
+
+    def spy_read_slice(self: FileArtifactStore, job_id: str, filename: str, offset: int = 0, max_bytes: int | None = None):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("read_slice must be offloaded via asyncio.to_thread")
+        slice_calls.append((offset, max_bytes))
+        return real_read_slice(self, job_id, filename, offset=offset, max_bytes=max_bytes)
+
+    def forbid_read_text(*args: Any, **kwargs: Any):
+        raise AssertionError("api_get_artifact must use read_slice instead of read_text")
+
+    monkeypatch.setattr(FileArtifactStore, "read_slice", spy_read_slice)
+    monkeypatch.setattr(FileArtifactStore, "read_text", forbid_read_text)
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(
+        f"/api/v1/jobs/{job['id']}/artifacts/markdown",
+        params={"offset": 4, "max_bytes": 6},
+    )
+    assert resp.status_code == 200
+    assert resp.text == "456789"
+    assert resp.headers["X-SiftLab-Truncated"] == "true"
+    assert resp.headers["X-SiftLab-Total-Bytes"] == "16"
+    assert slice_calls == [(4, 6)]
+
+
+def test_soak_check_measures_submission_latency_and_fails_on_blocked_jobs(monkeypatch, capsys):
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    job_counter = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            job_counter[0] += 1
+            clock[0] += 0.25  # each submission takes 250ms while earlier jobs finish in background
+            return httpx.Response(201, json={"id": f"job_{job_counter[0]}", "status": "queued"})
+        if request.method == "GET" and request.url.path.startswith("/api/v1/jobs/"):
+            status = "blocked" if request.url.path.endswith("job_2") else "completed"
+            return httpx.Response(200, json={"id": request.url.path.rsplit("/", 1)[-1], "status": status})
+        if request.method == "GET" and request.url.path == "/api/v1/stats":
+            return httpx.Response(200, json={"total_jobs": 2})
+        raise AssertionError(f"Unexpected {request.method} {request.url}")
+
+    real_client = httpx.Client
+
+    def mock_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(soak_check_module.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(soak_check_module.time, "sleep", fake_sleep)
+    monkeypatch.setattr(soak_check_module.httpx, "Client", mock_client)
+    monkeypatch.setenv("SIFTLAB_BASE_URL", "https://siftlab.test")
+    monkeypatch.setenv("SIFTLAB_API_KEY", "sfl_test")
+    monkeypatch.setattr(sys, "argv", ["soak_check.py", "--count", "2", "--target-url", "https://example.com"])
+
+    exit_code = soak_check_module.main()
+    out = json.loads(capsys.readouterr().out)
+
+    # Blocked job must cause non-zero exit code
+    assert exit_code == 1
+    assert out["outcomes"] == {"blocked": 1, "completed": 1}
+    # Job 1 was submitted at t=100.0 (after POST completed at 100.25), polled at t=100.50 -> >= 250ms
+    assert out["p95_ms"] >= 250.0
+
+
+def test_ui_renders_cancel_rerun_profile_actions_and_key_revoke_controls(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("https://example.com/ui-test", mode="auto")
+    store.create_profile("ui-prof", "", "", [{"name": "title", "selector": "h1", "type": "css"}])
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    client.post("/api/v1/keys", data={"name": "k1", "scopes": ["jobs:read"]})
+
+    detail = client.get(f"/jobs/{job['id']}")
+    assert detail.status_code == 200
+    assert "cancelJob(" in detail.text
+    assert "Re-run" in detail.text
+    assert 'download="raw.html"' in detail.text
+
+    profiles = client.get("/profiles")
+    assert profiles.status_code == 200
+    assert "editProfile(" in profiles.text
+    assert "deleteProfile(" in profiles.text
+
+    settings = client.get("/settings")
+    assert settings.status_code == 200
+    assert "new-key-banner" in settings.text
+    assert "revokeApiKey(" in settings.text
+

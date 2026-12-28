@@ -19,12 +19,21 @@
         <div class="text-xs text-amber-300 mt-1">{{ job.error_summary }}</div>
       {% endif %}
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
+      {% if job.status in ['queued', 'running'] %}
+      <button type="button" onclick="cancelJob({{ job.id | tojson }})" class="px-3 py-1.5 rounded-md bg-rose-950 border border-rose-700/60 text-rose-200 text-xs hover:bg-rose-900">Cancel</button>
+      {% endif %}
+      <form method="post" action="/ui/jobs" class="inline">
+        <input type="hidden" name="url" value="{{ job.url }}" />
+        <input type="hidden" name="mode" value="{{ job.mode }}" />
+        <input type="hidden" name="profile_id" value="{{ job.profile_id or '' }}" />
+        <button type="submit" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Re-run</button>
+      </form>
       <a href="/lab?job_id={{ job.id }}" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Open in Selector Lab</a>
       <a href="/api/v1/jobs/{{ job.id }}/artifacts/markdown" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Markdown</a>
       <a href="/api/v1/jobs/{{ job.id }}/artifacts/json" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">JSON</a>
       <a href="/api/v1/jobs/{{ job.id }}/artifacts/csv" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">CSV</a>
-      <a href="/api/v1/jobs/{{ job.id }}/artifacts/html" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">HTML</a>
+      <a href="/api/v1/jobs/{{ job.id }}/artifacts/html" download="raw.html" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">HTML</a>
     </div>
   </div>
 
@@ -111,4 +120,14 @@
     <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or "No JSON captured yet." }}</pre>
   </div>
 </div>
+<script>
+  async function cancelJob(jobId) {
+    const res = await fetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST' });
+    if (res.ok) {
+      location.reload();
+    } else {
+      alert((await res.json()).detail || 'Failed to cancel job');
+    }
+  }
+</script>
 {% endblock %}

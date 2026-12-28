@@ -10,8 +10,9 @@
 </div>
 
 <div class="bg-panel border border-line rounded-lg p-5 mb-5">
-  <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-3">Create Profile</h2>
-  <form id="profile-form" onsubmit="createProfile(event)" class="grid md:grid-cols-3 gap-3">
+  <h2 id="profile-form-title" class="text-xs uppercase tracking-wider text-slate-400 mb-3">Create Profile</h2>
+  <form id="profile-form" onsubmit="saveProfileForm(event)" class="grid md:grid-cols-3 gap-3">
+    <input type="hidden" name="profile_id" value="" />
     <input name="name" required placeholder="Profile name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
     <input name="target_url_pattern" placeholder="Target URL hint" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
     <input name="description" placeholder="Description" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
@@ -21,8 +22,9 @@
       <option value="xpath">xpath</option>
     </select>
     <input name="selectors" placeholder='Selectors JSON e.g. [{"name":"title","selector":"h1"}]' class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
-    <div class="md:col-span-3">
-      <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">Save Profile</button>
+    <div class="md:col-span-3 flex items-center gap-2">
+      <button type="submit" id="profile-submit-btn" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">Save Profile</button>
+      <button type="button" id="profile-cancel-edit" onclick="resetProfileForm()" class="hidden px-3 py-2 rounded-md bg-card border border-line text-xs text-slate-300">Cancel Edit</button>
     </div>
   </form>
 </div>
@@ -36,6 +38,7 @@
         <th class="text-left px-4 py-2.5">Item Selector</th>
         <th class="text-left px-4 py-2.5">Fields</th>
         <th class="text-left px-4 py-2.5">Updated</th>
+        <th class="text-right px-4 py-2.5">Actions</th>
       </tr>
     </thead>
     <tbody class="divide-y divide-line">
@@ -46,15 +49,40 @@
         <td class="px-4 py-2.5 font-mono text-xs text-slate-300">{{ p.item_selector or "—" }}{% if p.item_selector %} <span class="text-slate-500">({{ p.item_selector_type }})</span>{% endif %}</td>
         <td class="px-4 py-2.5 text-xs text-slate-300">{{ p.selectors|length }}</td>
         <td class="px-4 py-2.5 text-xs font-mono text-slate-400">{{ p.updated_at[:19] }}</td>
+        <td class="px-4 py-2.5 text-right whitespace-nowrap space-x-2">
+          <button type="button" onclick="editProfile({{ p | tojson }})" class="px-2.5 py-1 rounded bg-card border border-line text-xs text-slate-200 hover:border-accent">Edit</button>
+          <button type="button" onclick="deleteProfile({{ p.id | tojson }}, {{ p.name | tojson }})" class="px-2.5 py-1 rounded bg-rose-950 border border-rose-700/60 text-xs text-rose-200 hover:bg-rose-900">Delete</button>
+        </td>
       </tr>
       {% else %}
-      <tr><td colspan="5" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
+      <tr><td colspan="6" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
       {% endfor %}
     </tbody>
   </table>
 </div>
 <script>
-  async function createProfile(ev) {
+  function editProfile(profile) {
+    const f = document.getElementById('profile-form').elements;
+    f.profile_id.value = profile.id || '';
+    f.name.value = profile.name || '';
+    f.description.value = profile.description || '';
+    f.target_url_pattern.value = profile.target_url_pattern || '';
+    f.item_selector.value = profile.item_selector || '';
+    f.item_selector_type.value = profile.item_selector_type || 'css';
+    f.selectors.value = JSON.stringify(profile.selectors || []);
+    document.getElementById('profile-form-title').textContent = 'Edit Profile: ' + profile.name;
+    document.getElementById('profile-submit-btn').textContent = 'Update Profile';
+    document.getElementById('profile-cancel-edit').classList.remove('hidden');
+  }
+  function resetProfileForm() {
+    const form = document.getElementById('profile-form');
+    form.reset();
+    form.elements.profile_id.value = '';
+    document.getElementById('profile-form-title').textContent = 'Create Profile';
+    document.getElementById('profile-submit-btn').textContent = 'Save Profile';
+    document.getElementById('profile-cancel-edit').classList.add('hidden');
+  }
+  async function saveProfileForm(ev) {
     ev.preventDefault();
     const f = ev.target.elements;
     let selectors = [];
@@ -64,8 +92,11 @@
       alert('Invalid selectors JSON: ' + e);
       return;
     }
-    const res = await fetch('/api/v1/profiles', {
-      method: 'POST',
+    const profileId = f.profile_id.value.trim();
+    const endpoint = profileId ? '/api/v1/profiles/' + encodeURIComponent(profileId) : '/api/v1/profiles';
+    const method = profileId ? 'PATCH' : 'POST';
+    const res = await fetch(endpoint, {
+      method,
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         name: f.name.value.trim(),
@@ -79,7 +110,16 @@
     if (res.ok) {
       location.reload();
     } else {
-      alert((await res.json()).detail || 'Failed to create profile');
+      alert((await res.json()).detail || 'Failed to save profile');
+    }
+  }
+  async function deleteProfile(profileId, name) {
+    if (!confirm('Delete profile "' + name + '"?')) return;
+    const res = await fetch('/api/v1/profiles/' + encodeURIComponent(profileId), { method: 'DELETE' });
+    if (res.ok) {
+      location.reload();
+    } else {
+      alert((await res.json()).detail || 'Failed to delete profile');
     }
   }
 </script>

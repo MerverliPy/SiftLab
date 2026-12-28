@@ -4,7 +4,7 @@
 <div class="grid md:grid-cols-2 gap-5">
   <div class="bg-panel border border-line rounded-lg p-5">
     <h1 class="text-base font-semibold text-white mb-3">API Keys (Admin Only)</h1>
-    <form method="post" action="/api/v1/keys" class="space-y-3 mb-5">
+    <form id="create-key-form" method="post" action="/api/v1/keys" onsubmit="generateApiKey(event)" class="space-y-3 mb-5">
       <input name="name" required placeholder="e.g. opencode-agent" class="w-full px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white" />
       <div class="flex flex-wrap gap-3 text-xs text-slate-300">
         {% for s in valid_scopes %}
@@ -16,6 +16,13 @@
       </div>
       <button type="submit" class="px-4 py-2 rounded-md bg-accent text-slate-950 font-semibold text-xs">Generate Key</button>
     </form>
+    <div id="new-key-banner" class="hidden mb-4 p-3 rounded-md bg-emerald-950/60 border border-emerald-700/60 text-xs space-y-2">
+      <div class="text-emerald-200 font-semibold">Copy this API key now — it will not be shown again:</div>
+      <div class="flex items-center gap-2">
+        <code id="new-key-value" class="flex-1 font-mono text-white bg-canvas px-2 py-1 rounded break-all"></code>
+        <button type="button" onclick="copyNewKey()" class="px-2.5 py-1 rounded bg-accent text-slate-950 font-semibold">Copy</button>
+      </div>
+    </div>
     <div class="space-y-2">
       {% for k in keys %}
       <div class="flex items-center justify-between text-xs bg-canvas border border-line rounded p-2.5">
@@ -23,12 +30,46 @@
           <div class="text-white font-medium">{{ k.name }} <span class="font-mono text-slate-400">{{ k.key_prefix }}…</span></div>
           <div class="text-slate-400">{{ k.scopes|join(", ") }} {% if k.revoked_at %}<span class="text-rose-400">(revoked)</span>{% endif %}</div>
         </div>
+        {% if not k.revoked_at %}
+        <button type="button" onclick="revokeApiKey({{ k.id | tojson }}, {{ k.name | tojson }})" class="px-2.5 py-1 rounded bg-rose-950 border border-rose-700/60 text-rose-200 hover:bg-rose-900">Revoke</button>
+        {% endif %}
       </div>
       {% else %}
       <div class="text-xs text-slate-400">No API keys created yet.</div>
       {% endfor %}
     </div>
   </div>
+<script>
+  async function generateApiKey(ev) {
+    ev.preventDefault();
+    const form = ev.target;
+    const formData = new FormData(form);
+    const res = await fetch('/api/v1/keys', { method: 'POST', body: formData });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || 'Failed to generate API key');
+      return;
+    }
+    document.getElementById('new-key-value').textContent = data.raw_key || '';
+    document.getElementById('new-key-banner').classList.remove('hidden');
+    form.reset();
+  }
+  async function copyNewKey() {
+    const val = document.getElementById('new-key-value').textContent;
+    if (val && navigator.clipboard) {
+      await navigator.clipboard.writeText(val);
+    }
+  }
+  async function revokeApiKey(keyId, name) {
+    if (!confirm('Revoke API key "' + name + '"?')) return;
+    const res = await fetch('/api/v1/keys/' + encodeURIComponent(keyId), { method: 'DELETE' });
+    if (res.ok) {
+      location.reload();
+    } else {
+      alert((await res.json()).detail || 'Failed to revoke key');
+    }
+  }
+</script>
 
   <div class="bg-panel border border-line rounded-lg p-5 space-y-3">
     <h2 class="text-base font-semibold text-white">System Health</h2>

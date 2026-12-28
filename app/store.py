@@ -373,6 +373,26 @@ class SqliteJobStore:
             claimed = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(claimed) if claimed else None
 
+    def renew_lease(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: int = 90,
+        now_iso: str | None = None,
+    ) -> bool:
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(timezone.utc)
+        lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET lease_expires_at = ?
+                WHERE id = ? AND status = 'running' AND locked_by = ?
+                """,
+                (lease_exp, job_id, worker_id),
+            )
+            return cur.rowcount > 0
+
     def reclaim_expired_leases(self, now_iso: str | None = None) -> int:
         now = now_iso or _utc_now()
         with self._write_tx() as conn:
@@ -534,28 +554,79 @@ class SqliteJobStore:
         http_status: int | None = None,
         duration_ms: int | None = None,
         error_summary: str | None = None,
-    ) -> None:
+        worker_id: str | None = None,
+    ) -> bool:
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                UPDATE jobs
-                SET status = ?,
-                    locked_by = NULL,
-                    lease_expires_at = NULL,
-                    tier_used = COALESCE(?, tier_used),
-                    http_status = COALESCE(?, http_status),
-                    duration_ms = COALESCE(?, duration_ms),
-                    error_summary = ?,
-                    finished_at = ?
-                WHERE id = ?
-                """,
-                (status, tier_used, http_status, duration_ms, error_summary, _utc_now(), job_id),
-            )
+            if worker_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = ?,
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        tier_used = COALESCE(?, tier_used),
+                        http_status = COALESCE(?, http_status),
+                        duration_ms = COALESCE(?, duration_ms),
+                        error_summary = ?,
+                        finished_at = ?
+                    WHERE id = ? AND locked_by = ?
+                    """,
+                    (status, tier_used, http_status, duration_ms, error_summary, _utc_now(), job_id, worker_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = ?,
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        tier_used = COALESCE(?, tier_used),
+                        http_status = COALESCE(?, http_status),
+                        duration_ms = COALESCE(?, duration_ms),
+                        error_summary = ?,
+                        finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, tier_used, http_status, duration_ms, error_summary, _utc_now(), job_id),
+                )
+            return cur.rowcount > 0
 
-    def requeue_job(self, job_id: str, delay_seconds: float, error_summary: str | None = None) -> None:
-        run_after = (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat()
+    def requeue_job(
+        self,
+        job_id: str,
+        delay_seconds: float,
+        error_summary: str | None = None,
+        worker_id: str | None = None,
+        respect_max_attempts: bool = False,
+    ) -> bool:
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        run_after = (now_dt + timedelta(seconds=delay_seconds)).isoformat()
         with self._write_tx() as conn:
-            conn.execute(
+            row = conn.execute(
+                "SELECT attempt, max_attempts, locked_by FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if worker_id is not None and row["locked_by"] != worker_id:
+                return False
+            if respect_max_attempts and int(row["attempt"]) >= int(row["max_attempts"]):
+                summary = f"{error_summary or 'Requeue limit'} (max attempts exceeded)"
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed',
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        error_summary = ?,
+                        finished_at = ?
+                    WHERE id = ?
+                    """,
+                    (summary, now, job_id),
+                )
+                return False
+            cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'queued',
@@ -567,6 +638,7 @@ class SqliteJobStore:
                 """,
                 (run_after, error_summary, job_id),
             )
+            return cur.rowcount > 0
 
     # --- Profiles (single-record flat fields in v0.1.0) ---
     def create_profile(

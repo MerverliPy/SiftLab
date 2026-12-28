@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html as html_lib
 import sqlite3
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app import __version__
 from app.artifacts import DISK_LOW_ERROR, FileArtifactStore
@@ -26,13 +30,19 @@ from app.auth import (
 )
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
-from app.parser import extract_records
+from app.parser import InvalidSelectorError, extract_records, validate_profile_key
 from app.runner import JobRunner
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
 from app.store import SqliteJobStore
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 SESSION_COOKIE = "siftlab_session"
+VALID_MODES = frozenset({"auto", "http", "dynamic", "stealth"})
+UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+LOGIN_RATE_LIMIT_MAX_FAILURES = 10
+LOGIN_RATE_LIMIT_WINDOW_S = 300.0
+CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
+PROFILE_NOT_FOUND_ERROR = "Profile not found"
 
 
 class JobCreateRequest(BaseModel):
@@ -76,6 +86,11 @@ class LabTestRequest(BaseModel):
     item_selector: str | None = Field(default=None, max_length=512)
     item_selector_type: str = Field(default="css", pattern="^(css|xpath)$")
 
+    @field_validator("profile_key")
+    @classmethod
+    def _check_profile_key(cls, value: str) -> str:
+        return validate_profile_key(value)
+
 
 def create_app(settings: Settings | None = None, start_background: bool = True) -> FastAPI:
     cfg = settings or Settings.from_env()
@@ -99,6 +114,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         max_conns_per_host=cfg.ssrf_proxy_max_conns_per_host,
         max_headers=cfg.ssrf_proxy_max_headers,
         max_header_bytes=cfg.ssrf_proxy_max_header_bytes,
+        allowed_ports=cfg.ssrf_allowed_ports,
     )
     runner = JobRunner(
         settings=cfg,
@@ -124,12 +140,43 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     app = FastAPI(title="SiftLab", version=__version__, lifespan=lifespan)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+    login_failures: dict[str, deque[float]] = defaultdict(deque)
+
+    def _client_ip(request: Request) -> str:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip() or "unknown"
+        return request.client.host if request.client else "unknown"
+
+    def _is_https_request(request: Request) -> bool:
+        if cfg.cookie_secure or request.url.scheme == "https":
+            return True
+        proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        return proto == "https"
+
+    def _check_csrf_origin(request: Request) -> None:
+        if request.method.upper() not in UNSAFE_HTTP_METHODS:
+            return
+        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",", 1)[0].strip().lower()
+        if not host:
+            return
+        origin = request.headers.get("origin")
+        if origin:
+            if urlsplit(origin).netloc.lower() != host:
+                raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
+            return
+        referer = request.headers.get("referer")
+        if referer:
+            if urlsplit(referer).netloc.lower() != host:
+                raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
+
     def is_admin(request: Request) -> bool:
         return verify_session_token(request.cookies.get(SESSION_COOKIE), cfg.session_secret)
 
     def require_admin_ui(request: Request) -> None:
         if not is_admin(request):
             raise HTTPException(status_code=401, detail="Admin session required")
+        _check_csrf_origin(request)
 
     def require_auth(
         request: Request,
@@ -137,6 +184,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         if is_admin(request):
+            _check_csrf_origin(request)
             return {"role": "admin", "scopes": list(VALID_SCOPES)}
         if authorization and authorization.lower().startswith("bearer "):
             raw_key = authorization.split(" ", 1)[1].strip()
@@ -184,20 +232,37 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.post("/login", response_class=HTMLResponse)
     async def login_submit(request: Request, password: str = Form(...)) -> Response:
+        client_ip = _client_ip(request)
+        now = time.monotonic()
+        attempts = login_failures[client_ip]
+        while attempts and now - attempts[0] > LOGIN_RATE_LIMIT_WINDOW_S:
+            attempts.popleft()
+        if len(attempts) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
+            return templates.TemplateResponse(
+                request,
+                "login.html",
+                {"error": "Too many failed login attempts. Try again later."},
+                status_code=429,
+            )
         if not hmac.compare_digest(password, cfg.admin_password):
+            attempts.append(now)
             return templates.TemplateResponse(request, "login.html", {"error": "Invalid password"}, status_code=401)
+        login_failures.pop(client_ip, None)
         resp = RedirectResponse("/", status_code=303)
         resp.set_cookie(
             SESSION_COOKIE,
             create_session_token(cfg.session_secret),
             httponly=True,
+            secure=_is_https_request(request),
             samesite="lax",
             max_age=86400 * 7,
         )
         return resp
 
     @app.post("/logout")
-    async def logout() -> RedirectResponse:
+    async def logout(request: Request) -> RedirectResponse:
+        if is_admin(request):
+            _check_csrf_origin(request)
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE)
         return resp
@@ -210,6 +275,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     ) -> dict[str, Any]:
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
+        if body.profile_id and store.get_profile(body.profile_id) is None:
+            raise HTTPException(status_code=404, detail=PROFILE_NOT_FOUND_ERROR)
         if auth["role"] == "api_key":
             active = store.count_active_jobs_for_key(auth["id"])
             if active >= cfg.max_queued_jobs_per_key:
@@ -218,7 +285,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                     detail="Per-key queued job limit exceeded",
                 )
         try:
-            await async_validate_and_pin_host(body.url, allow_private=cfg.allow_private_networks)
+            await async_validate_and_pin_host(
+                body.url,
+                allow_private=cfg.allow_private_networks,
+                allowed_ports=cfg.ssrf_allowed_ports,
+            )
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
         return store.create_job(
@@ -231,6 +302,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/api/v1/jobs", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_list_jobs(limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise HTTPException(status_code=400, detail="limit must be positive")
         return store.list_jobs(limit=min(limit, 200), status=status)
 
     @app.get("/api/v1/stats", dependencies=[Depends(scope_dep("jobs:read"))])
@@ -272,7 +345,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if offset < 0 or (max_bytes is not None and max_bytes < 0):
             raise HTTPException(status_code=400, detail="offset and max_bytes must be non-negative")
         mapping = {
-            "html": ("raw.html", "text/html; charset=utf-8"),
+            "html": ("raw.html", "text/plain; charset=utf-8"),
             "markdown": ("content.md", "text/markdown; charset=utf-8"),
             "json": ("result.json", "application/json; charset=utf-8"),
             "csv": ("result.csv", "text/csv; charset=utf-8"),
@@ -280,37 +353,49 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if artifact_name not in mapping:
             raise HTTPException(status_code=404, detail="Unknown artifact type")
         filename, media_type = mapping[artifact_name]
-        content = artifacts.read_text(job_id, filename)
-        if content is None:
+        try:
+            sliced = await asyncio.to_thread(
+                artifacts.read_slice, job_id, filename, offset, max_bytes
+            )
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Artifact not found") from None
+        if sliced is None:
             raise HTTPException(status_code=404, detail="Artifact not found")
-        raw = content.encode("utf-8")
-        total_bytes = len(raw)
-        end = total_bytes if max_bytes is None else offset + max_bytes
-        chunk = raw[offset:end]
-        truncated = end < total_bytes
+        chunk, total_bytes, truncated = sliced
         resp = PlainTextResponse(
             content=chunk.decode("utf-8", errors="replace"),
             media_type=media_type,
         )
         resp.headers["X-SiftLab-Truncated"] = "true" if truncated else "false"
         resp.headers["X-SiftLab-Total-Bytes"] = str(total_bytes)
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        if artifact_name == "html":
+            resp.headers["Content-Disposition"] = 'attachment; filename="raw.html"'
+            resp.headers["Content-Security-Policy"] = "sandbox"
         return resp
 
     @app.post("/api/v1/lab/test", dependencies=[Depends(scope_dep("jobs:write"))])
     async def api_lab_test(body: LabTestRequest) -> dict[str, Any]:
-        html = artifacts.read_text(body.job_id, "raw.html")
+        try:
+            html = await asyncio.to_thread(artifacts.read_text, body.job_id, "raw.html")
+        except ValueError:
+            html = None
         if html is None:
             raise HTTPException(status_code=404, detail="Snapshot raw.html not found for job")
-        records = extract_records(
-            html=html,
-            selectors=[s.model_dump() for s in body.selectors],
-            item_selector=body.item_selector,
-            item_selector_type=body.item_selector_type,
-            max_items=cfg.max_extract_items,
-            profile_key=body.profile_key,
-            adaptive_dir=cfg.adaptive_dir,
-            auto_save=body.auto_save,
-        )
+        try:
+            records = await asyncio.to_thread(
+                extract_records,
+                html=html,
+                selectors=[s.model_dump() for s in body.selectors],
+                item_selector=body.item_selector,
+                item_selector_type=body.item_selector_type,
+                max_items=cfg.max_extract_items,
+                profile_key=body.profile_key,
+                adaptive_dir=cfg.adaptive_dir,
+                auto_save=body.auto_save,
+            )
+        except InvalidSelectorError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         items = [{"row_index": idx, "fields": rec} for idx, rec in enumerate(records)]
         return {
             "job_id": body.job_id,
@@ -342,7 +427,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 item_selector=body.item_selector,
                 item_selector_type=body.item_selector_type,
             )
-        except Exception as exc:
+        except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.patch("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("profiles:write"))])
@@ -441,15 +526,31 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     ) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
+        _check_csrf_origin(request)
+        if mode not in VALID_MODES:
+            return HTMLResponse(
+                "<div class='text-rose-400 text-sm p-2'>Invalid fetch mode.</div>",
+                status_code=400,
+            )
+        if profile_id and store.get_profile(profile_id) is None:
+            return HTMLResponse(
+                f"<div class='text-rose-400 text-sm p-2'>{PROFILE_NOT_FOUND_ERROR}</div>",
+                status_code=404,
+            )
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             return HTMLResponse(
                 f"<div class='text-rose-400 text-sm p-2'>{DISK_LOW_ERROR}</div>",
                 status_code=507,
             )
         try:
-            await async_validate_and_pin_host(url, allow_private=cfg.allow_private_networks)
+            await async_validate_and_pin_host(
+                url,
+                allow_private=cfg.allow_private_networks,
+                allowed_ports=cfg.ssrf_allowed_ports,
+            )
         except SSRFBlockedError as exc:
-            return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {exc}</div>", status_code=400)
+            escaped = html_lib.escape(str(exc))
+            return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {escaped}</div>", status_code=400)
         job = store.create_job(url=url, mode=mode, profile_id=profile_id or None)
         return RedirectResponse(f"/jobs/{job['id']}", status_code=303)
 
@@ -461,6 +562,13 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         bw = await browser_client.health()
+        markdown, json_text, csv_text, raw_slice = await asyncio.gather(
+            asyncio.to_thread(artifacts.read_text, job_id, "content.md"),
+            asyncio.to_thread(artifacts.read_text, job_id, "result.json"),
+            asyncio.to_thread(artifacts.read_text, job_id, "result.csv"),
+            asyncio.to_thread(artifacts.read_slice, job_id, "raw.html", 0, 20000),
+        )
+        raw_html = raw_slice[0].decode("utf-8", errors="replace") if raw_slice else ""
         return templates.TemplateResponse(
             request,
             "job_detail.html",
@@ -472,10 +580,10 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "attempts": store.get_attempts(job_id),
                 "fields": store.get_extraction_results(job_id),
                 "items": store.get_extraction_records(job_id),
-                "markdown": artifacts.read_text(job_id, "content.md") or "",
-                "json_text": artifacts.read_text(job_id, "result.json") or "",
-                "csv_text": artifacts.read_text(job_id, "result.csv") or "",
-                "raw_html": (artifacts.read_text(job_id, "raw.html") or "")[:20000],
+                "markdown": markdown or "",
+                "json_text": json_text or "",
+                "csv_text": csv_text or "",
+                "raw_html": raw_html,
             },
         )
 

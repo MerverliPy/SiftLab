@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    SIFTLAB_STRICT_SECRETS=true
 
 WORKDIR /srv/siftlab
 
@@ -15,7 +16,11 @@ RUN pip install -r requirements.txt
 
 COPY app ./app
 
-RUN mkdir -p /data/artifacts /data/adaptive
+RUN useradd --create-home --shell /usr/sbin/nologin siftlab && \
+    mkdir -p /data/artifacts /data/adaptive && \
+    chown -R siftlab:siftlab /srv/siftlab /data
+
+USER siftlab
 
 EXPOSE 8000
 

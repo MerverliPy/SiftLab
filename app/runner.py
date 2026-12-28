@@ -15,9 +15,18 @@ from app.browser_client import BrowserWorkerBusyError, BrowserWorkerUnavailableE
 from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
-from app.parser import extract_records, html_to_markdown, render_csv, render_json
+from app.parser import (
+    InvalidSelectorError,
+    extract_records,
+    find_missing_required_fields,
+    html_to_markdown,
+    render_csv,
+    render_json,
+)
 from app.ssrf_proxy import SSRFBlockedError, async_validate_and_pin_host
 from app.store import SqliteJobStore
+
+CANCELLED_BY_USER_ERROR = "Cancelled by user"
 
 
 def _has_missing_required_selector(
@@ -27,10 +36,7 @@ def _has_missing_required_selector(
     item_selector_type: str = "css",
 ) -> bool:
     """Return True if any required selector fails to match (without mutating fingerprints)."""
-    required_names = [
-        sel["name"] for sel in selectors if sel.get("required") and sel.get("name")
-    ]
-    if not required_names or not html:
+    if not html or not any(sel.get("required") and sel.get("name") for sel in selectors):
         return False
     records = extract_records(
         html=html,
@@ -41,15 +47,7 @@ def _has_missing_required_selector(
         adaptive_dir=None,
         auto_save=False,
     )
-    if not records:
-        return True
-    first = records[0]
-    for name in required_names:
-        field = first.get(name)
-        val = field.get("value") if field else None
-        if not field or field.get("match_mode") == "missing" or val is None or not str(val).strip():
-            return True
-    return False
+    return bool(find_missing_required_fields(records, selectors))
 
 
 def _parse_and_export_sync(
@@ -87,6 +85,7 @@ def _parse_and_export_sync(
         else []
     )
     fields = records[0] if records else {}
+    missing_required = find_missing_required_fields(records, selectors) if selectors else []
     markdown = html_to_markdown(html)
     json_text = render_json(
         job_id=job_id,
@@ -100,6 +99,7 @@ def _parse_and_export_sync(
         fields=fields,
         records=records,
         item_selector=item_selector,
+        missing_required_fields=missing_required,
     )
     csv_text = render_csv(
         job_id=job_id,
@@ -124,10 +124,18 @@ async def _fetch_tier1_http(
     allow_private: bool,
     timeout_s: float,
     max_bytes: int = 10_485_760,
+    allowed_ports: frozenset[int] | None = None,
 ) -> dict[str, Any]:
     """Tier 1 fast HTTP/TLS fetch routed through SSRF egress proxy."""
     t0 = time.monotonic()
-    await async_validate_and_pin_host(url, allow_private=allow_private)
+    if allowed_ports is not None:
+        await async_validate_and_pin_host(
+            url,
+            allow_private=allow_private,
+            allowed_ports=allowed_ports,
+        )
+    else:
+        await async_validate_and_pin_host(url, allow_private=allow_private)
 
     try:
         async with httpx.AsyncClient(
@@ -198,6 +206,7 @@ class JobRunner:
         self._browser_sem = asyncio.Semaphore(settings.browser_concurrency)
         self._pool: ProcessPoolExecutor | None = None
         self._last_sweep = 0.0
+        self._lease_renew_interval_s = max(5.0, settings.lease_duration_s / 3.0)
 
     async def start(self) -> None:
         self.store.reclaim_expired_leases()
@@ -227,7 +236,10 @@ class JobRunner:
                 self.store.reclaim_expired_leases()
                 now = time.monotonic()
                 if now - self._last_sweep > 86400:
-                    self.artifacts.sweep_expired(self.settings.artifact_retention_days)
+                    await asyncio.to_thread(
+                        self.artifacts.sweep_expired,
+                        self.settings.artifact_retention_days,
+                    )
                     self._last_sweep = now
 
                 for done_task in [t for t in self._active_tasks if t.done()]:
@@ -258,7 +270,42 @@ class JobRunner:
         job = self.store.get_job(job_id)
         return bool(job and job.get("cancel_requested"))
 
+    async def _lease_heartbeat(self, job_id: str, owner: str) -> None:
+        while True:
+            await asyncio.sleep(self._lease_renew_interval_s)
+            renewed = await asyncio.to_thread(
+                self.store.renew_lease,
+                job_id,
+                owner,
+                self.settings.lease_duration_s,
+            )
+            if not renewed:
+                return
+
     async def _execute_job(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        owner: str | None = job.get("locked_by")
+        heartbeat: asyncio.Task[None] | None = None
+        if owner:
+            heartbeat = asyncio.create_task(self._lease_heartbeat(job_id, owner))
+
+        try:
+            await self._run_job_body(job, owner)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.store.finish_job(
+                job_id,
+                status="failed",
+                error_summary=f"Execution error: {exc}",
+                worker_id=owner,
+            )
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+
+    async def _run_job_body(self, job: dict[str, Any], owner: str | None) -> None:
         job_id = job["id"]
         url = job["url"]
         mode = job["mode"]
@@ -286,7 +333,12 @@ class JobRunner:
         while idx < len(tiers):
             if self._is_cancelled(job_id):
                 await self.browser_client.cancel(job_id)
-                self.store.finish_job(job_id, status="cancelled", error_summary="Cancelled by user")
+                self.store.finish_job(
+                    job_id,
+                    status="cancelled",
+                    error_summary=CANCELLED_BY_USER_ERROR,
+                    worker_id=owner,
+                )
                 return
 
             tier = tiers[idx]
@@ -297,15 +349,22 @@ class JobRunner:
             try:
                 if tier == "http":
                     async with self._http_sem:
-                        res = await _fetch_tier1_http(
-                            url,
-                            proxy_url=self.proxy_url,
-                            allow_private=self.settings.allow_private_networks,
-                            timeout_s=min(25.0, self.settings.worker_hard_deadline_s),
-                            max_bytes=self.settings.max_http_response_bytes,
-                        )
+                        fetch_kwargs: dict[str, Any] = {
+                            "proxy_url": self.proxy_url,
+                            "allow_private": self.settings.allow_private_networks,
+                            "timeout_s": min(25.0, self.settings.worker_hard_deadline_s),
+                            "max_bytes": self.settings.max_http_response_bytes,
+                        }
+                        if self.settings.ssrf_allowed_ports is not None:
+                            fetch_kwargs["allowed_ports"] = self.settings.ssrf_allowed_ports
+                        res = await _fetch_tier1_http(url, **fetch_kwargs)
                 else:
-                    await async_validate_and_pin_host(url, allow_private=self.settings.allow_private_networks)
+                    validate_kwargs: dict[str, Any] = {
+                        "allow_private": self.settings.allow_private_networks,
+                    }
+                    if self.settings.ssrf_allowed_ports is not None:
+                        validate_kwargs["allowed_ports"] = self.settings.ssrf_allowed_ports
+                    await async_validate_and_pin_host(url, **validate_kwargs)
                     async with self._browser_sem:
                         res = await self.browser_client.fetch(
                             job_id=job_id,
@@ -313,6 +372,7 @@ class JobRunner:
                             tier=tier,
                             wait_for_selector=wait_for,
                             deadline_ms=int(self.settings.worker_hard_deadline_s * 1000),
+                            max_response_bytes=self.settings.max_browser_response_bytes,
                         )
             except SSRFBlockedError as exc:
                 self.store.record_attempt(
@@ -333,10 +393,17 @@ class JobRunner:
                     tier_used=tier,
                     http_status=403,
                     error_summary=str(exc),
+                    worker_id=owner,
                 )
                 return
             except BrowserWorkerBusyError as exc:
-                self.store.requeue_job(job_id, delay_seconds=exc.retry_after_s, error_summary=str(exc))
+                self.store.requeue_job(
+                    job_id,
+                    delay_seconds=exc.retry_after_s,
+                    error_summary=str(exc),
+                    worker_id=owner,
+                    respect_max_attempts=True,
+                )
                 return
             except BrowserWorkerUnavailableError as exc:
                 error_summary = f"browser-worker unavailable: {exc}"
@@ -354,6 +421,18 @@ class JobRunner:
                 )
                 final_state = "failed"
                 break
+
+            if self._is_cancelled(job_id):
+                await self.browser_client.cancel(job_id)
+                self.store.finish_job(
+                    job_id,
+                    status="cancelled",
+                    tier_used=final_tier,
+                    duration_ms=total_ms,
+                    error_summary=CANCELLED_BY_USER_ERROR,
+                    worker_id=owner,
+                )
+                return
 
             dur = int(res.get("duration_ms") or 0)
             total_ms += dur
@@ -426,13 +505,26 @@ class JobRunner:
             if decision.outcome == "succeeded":
                 final_state = "completed"
                 error_summary = None
-            elif decision.outcome == "blocked":
+            elif decision.outcome == "blocked" or decision.reason == "challenge_detected":
                 final_state = "blocked"
                 error_summary = decision.reason
             else:
                 final_state = "failed"
                 error_summary = decision.reason
             break
+
+        if self._is_cancelled(job_id):
+            await self.browser_client.cancel(job_id)
+            self.store.finish_job(
+                job_id,
+                status="cancelled",
+                tier_used=final_tier,
+                http_status=final_status_code,
+                duration_ms=total_ms,
+                error_summary=CANCELLED_BY_USER_ERROR,
+                worker_id=owner,
+            )
+            return
 
         # Offload CPU-bound parsing & Markdown generation to bounded ProcessPoolExecutor
         if final_html:
@@ -455,9 +547,10 @@ class JobRunner:
                     http_status=final_status_code,
                     duration_ms=total_ms,
                     error_summary=DISK_LOW_ERROR,
+                    worker_id=owner,
                 )
                 return
-            self.artifacts.save_text(job_id, "raw.html", final_html)
+            await asyncio.to_thread(self.artifacts.save_text, job_id, "raw.html", final_html)
             loop = asyncio.get_running_loop()
             if self._pool is not None:
                 parsed = await loop.run_in_executor(
@@ -497,9 +590,20 @@ class JobRunner:
                     item_selector_type,
                     self.settings.max_extract_items,
                 )
-            self.artifacts.save_text(job_id, "content.md", parsed["markdown"])
-            self.artifacts.save_text(job_id, "result.json", parsed["json_text"])
-            self.artifacts.save_text(job_id, "result.csv", parsed["csv_text"])
+            if self._is_cancelled(job_id):
+                self.store.finish_job(
+                    job_id,
+                    status="cancelled",
+                    tier_used=final_tier,
+                    http_status=final_status_code,
+                    duration_ms=total_ms,
+                    error_summary=CANCELLED_BY_USER_ERROR,
+                    worker_id=owner,
+                )
+                return
+            await asyncio.to_thread(self.artifacts.save_text, job_id, "content.md", parsed["markdown"])
+            await asyncio.to_thread(self.artifacts.save_text, job_id, "result.json", parsed["json_text"])
+            await asyncio.to_thread(self.artifacts.save_text, job_id, "result.csv", parsed["csv_text"])
             if parsed.get("records"):
                 self.store.save_extraction_records(
                     job_id,
@@ -514,4 +618,5 @@ class JobRunner:
             http_status=final_status_code,
             duration_ms=total_ms,
             error_summary=error_summary,
+            worker_id=owner,
         )

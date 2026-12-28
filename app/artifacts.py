@@ -54,6 +54,25 @@ class FileArtifactStore:
             return None
         return path.read_text(encoding="utf-8")
 
+    def read_slice(
+        self,
+        job_id: str,
+        filename: str,
+        offset: int = 0,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, int, bool] | None:
+        path = self._job_dir(job_id) / Path(filename).name
+        if not path.is_file():
+            return None
+        total_bytes = path.stat().st_size
+        start = min(max(0, offset), total_bytes)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read() if max_bytes is None else fh.read(max(0, max_bytes))
+        end = total_bytes if max_bytes is None else offset + max_bytes
+        truncated = end < total_bytes
+        return chunk, total_bytes, truncated
+
     def sweep_expired(self, retention_days: int) -> int:
         cutoff = time.time() - (retention_days * 86400)
         removed = 0

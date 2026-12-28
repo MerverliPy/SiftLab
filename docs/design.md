@@ -21,7 +21,7 @@ SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser
 
 | Common Scraping Pain Point | How SiftLab Solves It (`v0.1.0`) |
 | :--- | :--- |
-| Selectors break silently after redesigns | **Adaptive Selector Lab** saves Scrapling fingerprints and flags fields as `Direct` vs. `Relocated` (with similarity score). |
+| Selectors break silently after redesigns | **Adaptive Selector Lab** saves local JSON element fingerprints (`app/parser.py`) and flags fields as `Direct` vs. `Relocated` (with heuristic similarity score). |
 | Headless browsers eat RAM & crash the app | **Two-container split** (`browser-worker` isolated with `mem_limit: 4g`, `shm_size: 1g`, `init: true`, per-job `os.killpg` reaping) + **HTTP-first smart escalation**. |
 | Scripts crash with no history or retries | **Persistent SQLite job queue** with retries, backoff, status badges, and full escalation trace per job. |
 | Raw HTML wastes LLM tokens / needs cleanup | Built-in **Clean Exports** generating Markdown, JSON, CSV, and Raw HTML for every job. |
@@ -105,7 +105,7 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 +------------------------------------+------------------------------------+
 ```
 
-- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` immediately in `<100 ms` with zero outbound traffic.
+- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` locally without triggering any outbound traffic.
 - **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, the field renders an amber **`Relocated`** badge with the similarity score so the user knows it *worked* and can optionally update the stored selector.
 
 ### 4.4 Profiles (`/profiles`)
@@ -133,22 +133,22 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
   "duration_ms": 2062,
   "escalation_trace": [
     {
-      "attempt": 1,
+      "attempt_num": 1,
       "tier": "http",
       "status_code": 200,
       "duration_ms": 142,
       "bytes": 1840,
       "outcome": "escalated",
-      "reason": "js_shell_detected"
+      "escalation_reason": "js_shell_detected"
     },
     {
-      "attempt": 2,
+      "attempt_num": 2,
       "tier": "dynamic",
       "status_code": 200,
       "duration_ms": 1920,
       "bytes": 84200,
       "outcome": "succeeded",
-      "reason": null
+      "escalation_reason": null
     }
   ],
   "fields": {
@@ -161,7 +161,7 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 ```
 
 ### `content.md`
-Clean article/main-content Markdown stripped of `<script>`, `<style>`, cookie banners, and nav boilerplate—ready to paste directly into LLMs or RAG pipelines.
+Clean article/main-content Markdown stripped of `<script>`, `<style>`, `<noscript>`, `<svg>`, `<nav>`, and `<footer>` boilerplate (preferring `<main>` or `<article>` when present)—ready to paste directly into LLMs or RAG pipelines.
 
 ### `result.csv`
 Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data row per completed job using a single-record profile in `v0.1.0`. (Repeating list rows arrive in `v0.2.0`.)

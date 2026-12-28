@@ -1,6 +1,6 @@
 # SiftLab — Technical Architecture
 
-> **Status:** Hardened blueprint (`v0.1.0` — Option A with 5 non-negotiable hardenings)  
+> **Status:** Current architecture reference (reconciled with `v0.2.4` hardening)  
 > **Companion docs:** [Product & UX Design](design.md) · [Brainstorming Spec](superpowers/specs/2026-12-24-siftlab-design.md) · [v0.1.0 Plan](superpowers/plans/2026-12-24-siftlab-v0.1.0.md)
 
 ---
@@ -69,11 +69,11 @@ SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host R
   - **REST API Router (`/api/v1/*`):** Full programmatic access for job creation, status/trace inspection, profile management, and artifact downloads.
   - **Auth Middleware:** Session cookie for admin UI (`SIFTLAB_ADMIN_PASSWORD`) + SHA-256 hashed Bearer API keys (`sfl_...`) for API clients.
   - **Narrow Adapter Interfaces:** `JobStore`, `BrowserClient`, and `ArtifactStore` protocols keep business logic decoupled so `v0.3.0`'s optional Postgres/Redis profile stays additive.
-  - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), exponential backoff retries, timeouts, and cancellation flags.
-  - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound Scrapling/lxml matching, adaptive relocation, and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling.
+  - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), lease renewal heartbeats, ownership-guarded completion, bounded busy-worker requeue, timeouts, and authoritative cancellation flags.
+  - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound BeautifulSoup/lxml matching, local adaptive relocation (`app/parser.py`), and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling.
   - **Smart Escalation Router:** Orchestrates Tier 1 (`http`) → Tier 2 (`dynamic`) → Tier 3 (`stealth`) fallback logic and persists an attempt-by-attempt trace.
-  - **Tier 1 HTTP Fetcher:** Scrapling `Fetcher` (TLS/JA3 & browser header impersonation) running through the connect-time IP-pinning SSRF egress proxy.
-  - **Artifact Retention Sweep:** Daily background sweep deleting expired `/data/artifacts/<job_id>/` directories past configured retention days.
+  - **Tier 1 HTTP Fetcher:** Async `httpx` client with browser-like headers and streaming `MAX_HTTP_RESPONSE_BYTES` enforcement running through the connect-time IP-pinning SSRF egress proxy.
+  - **Artifact Retention Sweep:** Daily background sweep (offloaded via `asyncio.to_thread`) deleting expired `/data/artifacts/<job_id>/` directories past configured retention days.
 
 ### 3.2 `siftlab-browser` Container (`browser-worker`)
 - **Runtime:** Python 3.12+, FastAPI (internal only), `scrapling[fetchers]` + Playwright Chromium, **`init: true` (`tini`)** for PID 1 zombie reaping.
@@ -150,7 +150,7 @@ All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-inte
 │       ├── content.md      # Clean LLM-ready Markdown
 │       ├── result.json     # Metadata + escalation trace + extracted fields
 │       └── result.csv      # Flattened single-record fields (when profile used)
-└── adaptive/               # Scrapling adaptive element fingerprint store
+└── adaptive/               # Local atomic JSON adaptive element fingerprint store (app/parser.py)
 ```
 
 ### Core SQLite Tables (`v0.1.0`)
@@ -185,7 +185,7 @@ Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, 
    - Link-local & cloud metadata (`169.254.0.0/16`, `fe80::/10`)
    - Tailscale CGNAT (`100.64.0.0/10`)
    - Multicast/reserved ranges
-3. **Both tiers routed identically:** Tier 1 (`curl_cffi`/Scrapling `Fetcher`) and Tiers 2/3 (Chromium via proxy config) pass every request, redirect hop, and iframe/subresource through the same validator.
+3. **Both tiers routed identically:** Tier 1 (`httpx`) and Tiers 2/3 (Chromium via proxy config) pass every request, redirect hop, and iframe/subresource through the same validator (including the default destination port allowlist `{80, 443, 8080, 8443}` when private networks are blocked).
 4. **Opt-in override:** `SIFTLAB_ALLOW_PRIVATE_NETWORKS=false` by default. Setting it to `true` allows homelab users to explicitly scrape internal apps.
 
 ### 7.3 Secrets Hygiene
@@ -207,14 +207,15 @@ Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, 
 
 ---
 
-## 9. Planned Evolution (`v0.2.0` → `v0.3.0`)
+## 9. Implemented vs. Planned Evolution
 
-- **`v0.2.0`:**
-  - Optional **`discord-bot` Compose profile** calling `/api/v1/*` with a scoped API key (slash commands, progress embeds, small export attachments + Web UI links).
+- **Implemented (`v0.2.0` – `v0.2.4`):**
   - **Repeating list/container extraction** (`item_selector` producing multiple JSON objects / CSV rows per page).
-  - Built-in **MCP server** (connecting directly to OpenCode on `dev-host`).
+  - Stateless **`stdio` MCP adapter** (`mcp_server/server.py`, connecting OpenCode on `dev-host` to `/api/v1/*`).
+  - Bounded SSRF proxy caps + port allowlist, `/data` disk circuit breaker, `/api/v1/stats` telemetry, lease renewal/ownership guards, authoritative cancellation, and browser response size caps.
+- **Planned (`v0.3.0+`):**
+  - Optional **`discord-bot` Compose profile** calling `/api/v1/*` with a scoped API key.
   - **Spider engine** with sitemap discovery, domain rate limiting, and pause/resume checkpoints.
-- **`v0.3.0`:**
   - Cron **scheduler** for recurring jobs.
   - DOM/content **change diffing + webhook alerts**.
   - Bring-your-own **proxy pool manager** (health checks & rotation).

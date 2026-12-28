@@ -30,9 +30,11 @@ def _poll_job(
     client: httpx.Client,
     job_id: str,
     poll_timeout_s: float,
+    submitted_at: float | None = None,
 ) -> tuple[dict[str, Any], float]:
-    t0 = time.monotonic()
-    deadline = t0 + poll_timeout_s
+    poll_start = time.monotonic()
+    origin = submitted_at if submitted_at is not None else poll_start
+    deadline = poll_start + poll_timeout_s
     delay = 0.25
     last: dict[str, Any] = {}
     while True:
@@ -40,10 +42,10 @@ def _poll_job(
         resp.raise_for_status()
         last = resp.json()
         if last.get("status") in {"completed", "failed", "blocked", "cancelled"}:
-            return last, (time.monotonic() - t0) * 1000.0
+            return last, (time.monotonic() - origin) * 1000.0
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {"status": "timeout", "id": job_id}, (time.monotonic() - t0) * 1000.0
+            return {"status": "timeout", "id": job_id}, (time.monotonic() - origin) * 1000.0
         time.sleep(min(delay, remaining))
         delay = min(delay * 2.0, 2.0)
 
@@ -65,19 +67,20 @@ def main() -> int:
     headers = {"Authorization": f"Bearer {api_key}"}
     outcomes: Counter[str] = Counter()
     latencies_ms: list[float] = []
-    job_ids: list[str] = []
+    submitted_jobs: list[tuple[str, float]] = []
 
     with httpx.Client(base_url=base_url, headers=headers, timeout=30.0) as client:
         for i in range(max(1, args.count)):
             mode = "dynamic" if (args.mode == "mixed" and i % 5 == 0) else "http"
+            submitted_at = time.monotonic()
             resp = client.post("/api/v1/jobs", json={"url": args.target_url, "mode": mode})
             if resp.status_code != 201:
                 outcomes[f"create_http_{resp.status_code}"] += 1
                 continue
-            job_ids.append(resp.json()["id"])
+            submitted_jobs.append((resp.json()["id"], submitted_at))
 
-        for job_id in job_ids:
-            job, elapsed_ms = _poll_job(client, job_id, args.poll_timeout)
+        for job_id, submitted_at in submitted_jobs:
+            job, elapsed_ms = _poll_job(client, job_id, args.poll_timeout, submitted_at=submitted_at)
             outcomes[str(job.get("status", "unknown"))] += 1
             latencies_ms.append(elapsed_ms)
 
@@ -86,7 +89,7 @@ def main() -> int:
 
     summary = {
         "count_requested": args.count,
-        "count_created": len(job_ids),
+        "count_created": len(submitted_jobs),
         "mode": args.mode,
         "target_url": args.target_url,
         "outcomes": dict(sorted(outcomes.items())),
@@ -94,8 +97,8 @@ def main() -> int:
         "stats_after": stats_after,
     }
     print(json.dumps(summary, indent=2))
-    failed = outcomes.get("failed", 0) + outcomes.get("timeout", 0)
-    return 0 if failed == 0 and len(job_ids) == args.count else 1
+    non_completed = sum(count for status, count in outcomes.items() if status != "completed")
+    return 0 if non_completed == 0 and len(submitted_jobs) == args.count else 1
 
 
 if __name__ == "__main__":

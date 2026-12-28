@@ -11,6 +11,11 @@ import time
 from typing import Any
 
 
+BROWSER_MAX_BYTES_ERROR = "Response exceeded max_browser_response_bytes"
+DEFAULT_MAX_BROWSER_RESPONSE_BYTES = 10_485_760
+_STDOUT_ENVELOPE_OVERHEAD = 8192
+
+
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
@@ -34,6 +39,7 @@ req = json.loads(sys.stdin.read())
 url = req["url"]
 tier = req["tier"]
 wait_for = req.get("wait_for_selector")
+max_response_bytes = req.get("max_response_bytes")
 proxy = os.getenv("SSRF_EGRESS_PROXY") or None
 t0 = time.monotonic()
 
@@ -67,13 +73,23 @@ try:
                 final_url = pg.url
             finally:
                 browser.close()
-    out = {
-        "ok": True,
-        "status_code": status,
-        "final_url": final_url,
-        "html": html,
-        "duration_ms": int((time.monotonic() - t0) * 1000),
-    }
+    if max_response_bytes and len(html.encode("utf-8")) > int(max_response_bytes):
+        out = {
+            "ok": False,
+            "status_code": status,
+            "final_url": final_url,
+            "html": "",
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "error": "Response exceeded max_browser_response_bytes",
+        }
+    else:
+        out = {
+            "ok": True,
+            "status_code": status,
+            "final_url": final_url,
+            "html": html,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+        }
 except Exception as exc:
     out = {
         "ok": False,
@@ -107,8 +123,15 @@ class SubprocessRegistry:
         tier: str,
         wait_for_selector: str | None = None,
         deadline_ms: int = 45000,
+        max_response_bytes: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
+        effective_max_bytes = (
+            max(1024, int(max_response_bytes))
+            if max_response_bytes is not None
+            else DEFAULT_MAX_BROWSER_RESPONSE_BYTES
+        )
+        stdout_limit = effective_max_bytes + _STDOUT_ENVELOPE_OVERHEAD
         popen_kwargs: dict[str, Any] = {}
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
@@ -128,12 +151,43 @@ class SubprocessRegistry:
                 "url": url,
                 "tier": tier,
                 "wait_for_selector": wait_for_selector,
+                "max_response_bytes": effective_max_bytes,
             }
         ).encode("utf-8")
 
+        async def _read_bounded(stream: asyncio.StreamReader | None, limit: int) -> tuple[bytes, bool]:
+            if stream is None:
+                return b"", False
+            buf = bytearray()
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    return bytes(buf), False
+                if len(buf) + len(chunk) > limit:
+                    return bytes(buf), True
+                buf.extend(chunk)
+
+        async def _communicate_bounded() -> tuple[bytes, bytes, bool]:
+            if proc.stdin is not None:
+                proc.stdin.write(payload)
+                await proc.stdin.drain()
+                proc.stdin.close()
+            stdout_task = asyncio.create_task(_read_bounded(proc.stdout, stdout_limit))
+            stderr_task = asyncio.create_task(_read_bounded(proc.stderr, 65536))
+            stdout_data, exceeded = await stdout_task
+            if exceeded:
+                _kill_process_group(proc)
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+                await proc.wait()
+                return b"", b"", True
+            stderr_data, _ = await stderr_task
+            await proc.wait()
+            return stdout_data, stderr_data, False
+
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(payload),
+            stdout, stderr, exceeded = await asyncio.wait_for(
+                _communicate_bounded(),
                 timeout=max(1.0, deadline_ms / 1000.0),
             )
         except asyncio.TimeoutError:
@@ -154,6 +208,16 @@ class SubprocessRegistry:
         finally:
             self._procs.pop(job_id, None)
 
+        if exceeded:
+            return {
+                "ok": False,
+                "status_code": None,
+                "final_url": url,
+                "html": "",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "error": BROWSER_MAX_BYTES_ERROR,
+            }
+
         if not stdout:
             return {
                 "ok": False,
@@ -163,4 +227,25 @@ class SubprocessRegistry:
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "error": stderr.decode("utf-8", errors="replace").strip() or "Empty worker output",
             }
-        return json.loads(stdout.decode("utf-8"))
+        try:
+            parsed = json.loads(stdout.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            return {
+                "ok": False,
+                "status_code": None,
+                "final_url": url,
+                "html": "",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "error": f"Invalid worker output: {exc}",
+            }
+        html_out = parsed.get("html") or ""
+        if isinstance(html_out, str) and len(html_out.encode("utf-8")) > effective_max_bytes:
+            return {
+                "ok": False,
+                "status_code": parsed.get("status_code"),
+                "final_url": parsed.get("final_url") or url,
+                "html": "",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "error": BROWSER_MAX_BYTES_ERROR,
+            }
+        return parsed

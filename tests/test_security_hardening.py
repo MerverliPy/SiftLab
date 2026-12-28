@@ -1,0 +1,305 @@
+"""TDD tests for security hardening, validation, and SSRF port controls."""
+
+from __future__ import annotations
+
+import csv
+import io
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.artifacts import FileArtifactStore
+from app.config import Settings
+from app.main import create_app
+from app.parser import extract_fields, extract_records, render_csv
+from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, validate_and_pin_host
+from app.store import SqliteJobStore
+from browser_worker.server import create_worker_app
+
+
+def _make_settings(tmp_path: Path, **overrides) -> Settings:
+    base = Settings(
+        data_dir=tmp_path,
+        admin_password="test-password",
+        session_secret="test-secret-key",
+        internal_worker_token="test-worker-token",
+        browser_worker_url="http://127.0.0.1:65500",
+        http_concurrency=4,
+        browser_concurrency=2,
+        app_http_timeout_s=55.0,
+        worker_hard_deadline_s=45.0,
+        allow_private_networks=False,
+        ssrf_proxy_port=0,
+        artifact_retention_days=30,
+        lease_duration_s=90,
+        poll_interval_s=0.2,
+        process_pool_workers=1,
+    )
+    return replace(base, **overrides) if overrides else base
+
+
+def test_html_artifact_served_safely_as_sandboxed_attachment(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/xss", mode="http")
+    artifacts.save_text(job["id"], "raw.html", "<script>alert(1)</script>")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    resp = client.get(f"/api/v1/jobs/{job['id']}/artifacts/html")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain")
+    assert "attachment" in resp.headers.get("content-disposition", "").lower()
+    assert "sandbox" in resp.headers.get("content-security-policy", "").lower()
+    assert resp.headers.get("x-content-type-options", "").lower() == "nosniff"
+    assert resp.text == "<script>alert(1)</script>"
+
+
+@pytest.mark.parametrize("bad_key", ["../escape", "..\\escape", "a/b", "a\\b", ".hidden", "..", ""])
+def test_parser_rejects_profile_key_path_traversal(tmp_path: Path, bad_key: str):
+    adaptive_dir = tmp_path / "adaptive"
+    html = "<html><body><h1>Hello</h1></body></html>"
+    selectors = [{"name": "title", "selector": "h1", "type": "css", "adaptive": True}]
+
+    with pytest.raises(ValueError, match="profile_key"):
+        extract_fields(html, selectors, profile_key=bad_key, adaptive_dir=adaptive_dir, auto_save=True)
+
+    with pytest.raises(ValueError, match="profile_key"):
+        extract_records(
+            html,
+            selectors,
+            item_selector="body",
+            profile_key=bad_key,
+            adaptive_dir=adaptive_dir,
+            auto_save=True,
+        )
+
+    assert not (tmp_path / "escape.json").exists()
+
+
+def test_lab_test_api_rejects_path_traversal_profile_key(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/page", mode="http")
+    artifacts.save_text(job["id"], "raw.html", "<html><body><h1>Hello</h1></body></html>")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    resp = client.post(
+        "/api/v1/lab/test",
+        json={
+            "job_id": job["id"],
+            "selectors": [{"name": "title", "selector": "h1", "type": "css"}],
+            "profile_key": "../escaped",
+            "auto_save": True,
+        },
+    )
+    assert resp.status_code in (400, 422)
+    assert not (tmp_path / "escaped.json").exists()
+
+
+def test_ui_create_job_escapes_ssrf_error_and_validates_mode(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    xss_resp = client.post(
+        "/ui/jobs",
+        data={"url": "http://<svg/onload=alert(1)>", "mode": "http"},
+    )
+    assert xss_resp.status_code == 400
+    assert "<svg" not in xss_resp.text
+    assert "&lt;svg" in xss_resp.text
+
+    bad_mode = client.post(
+        "/ui/jobs",
+        data={"url": "https://example.com", "mode": "bogus"},
+    )
+    assert bad_mode.status_code == 400
+    assert SqliteJobStore(cfg.db_path).list_jobs(limit=10) == []
+
+
+def test_lab_page_json_encodes_job_url_in_script(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("https://example.com/a'b\\", mode="http")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(f"/lab?job_id={job['id']}")
+    assert resp.status_code == 200
+    # Must be JSON-encoded inside <script>, never raw single-quoted string ending in backslash
+    assert "target_url_pattern: 'https://example.com/a" not in resp.text
+    assert 'target_url_pattern: "https://example.com/a\\u0027b\\\\"' in resp.text
+
+
+def test_api_list_jobs_rejects_non_positive_limit(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    assert client.get("/api/v1/jobs", params={"limit": -1}).status_code == 400
+    assert client.get("/api/v1/jobs", params={"limit": 0}).status_code == 400
+    assert client.get("/api/v1/jobs", params={"limit": 500}).status_code == 200
+
+
+def test_api_and_ui_reject_nonexistent_profile_id(tmp_path: Path):
+    cfg = _make_settings(tmp_path, allow_private_networks=True)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    api_resp = client.post(
+        "/api/v1/jobs",
+        json={"url": "http://127.0.0.1:9/", "mode": "http", "profile_id": "prof_does_not_exist"},
+    )
+    assert api_resp.status_code == 404
+
+    ui_resp = client.post(
+        "/ui/jobs",
+        data={"url": "http://127.0.0.1:9/", "mode": "http", "profile_id": "prof_does_not_exist"},
+    )
+    assert ui_resp.status_code == 404
+    assert SqliteJobStore(cfg.db_path).list_jobs(limit=10) == []
+
+
+def test_create_profile_only_maps_integrity_error_to_409(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app, raise_server_exceptions=False)
+    client.post("/login", data={"password": "test-password"})
+
+    ok = client.post("/api/v1/profiles", json={"name": "dup-test", "selectors": []})
+    assert ok.status_code == 201
+    dup = client.post("/api/v1/profiles", json={"name": "dup-test", "selectors": []})
+    assert dup.status_code == 409
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unexpected db failure")
+
+    monkeypatch.setattr(SqliteJobStore, "create_profile", boom)
+    err = client.post("/api/v1/profiles", json={"name": "other", "selectors": []})
+    assert err.status_code == 500
+
+
+def test_settings_rejects_placeholder_and_strict_dev_secrets(monkeypatch):
+    monkeypatch.setenv("SIFTLAB_ADMIN_PASSWORD", "change-me-strong-password")
+    monkeypatch.setenv("SIFTLAB_SESSION_SECRET", "real-random-secret-value-123456")
+    monkeypatch.setenv("INTERNAL_WORKER_TOKEN", "real-random-token-value-123456")
+    with pytest.raises(ValueError, match="SIFTLAB_ADMIN_PASSWORD"):
+        Settings.from_env()
+
+    monkeypatch.delenv("SIFTLAB_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("SIFTLAB_SESSION_SECRET", raising=False)
+    monkeypatch.delenv("INTERNAL_WORKER_TOKEN", raising=False)
+    monkeypatch.setenv("SIFTLAB_STRICT_SECRETS", "true")
+    with pytest.raises(ValueError, match="SIFTLAB_ADMIN_PASSWORD"):
+        Settings.from_env()
+
+    monkeypatch.setenv("INTERNAL_WORKER_TOKEN", "change-me-run-openssl-rand-hex-32")
+    with pytest.raises(ValueError, match="INTERNAL_WORKER_TOKEN"):
+        create_worker_app()
+
+
+def test_login_sets_secure_cookie_over_https_and_rate_limits_failures(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    ok = client.post(
+        "/login",
+        data={"password": "test-password"},
+        headers={"X-Forwarded-Proto": "https"},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    set_cookie = ok.headers.get("set-cookie", "").lower()
+    assert "secure" in set_cookie
+
+    client.cookies.clear()
+    statuses = []
+    for _ in range(12):
+        r = client.post("/login", data={"password": "wrong"})
+        statuses.append(r.status_code)
+    assert 429 in statuses
+
+
+def test_csrf_origin_check_blocks_cross_origin_cookie_post_allows_same_origin_and_bearer(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    # Cross-origin cookie-authenticated POST is rejected
+    cross = client.post(
+        "/api/v1/keys",
+        data={"name": "evil", "scopes": ["jobs:read"]},
+        headers={"Origin": "https://evil.example"},
+    )
+    assert cross.status_code == 403
+
+    # Same-origin cookie-authenticated POST succeeds
+    same = client.post(
+        "/api/v1/keys",
+        data={"name": "good", "scopes": ["jobs:read", "profiles:write"]},
+        headers={"Origin": "http://testserver"},
+    )
+    assert same.status_code == 201
+    raw_key = same.json()["raw_key"]
+
+    # Bearer API clients are not cookie-authenticated so Origin doesn't block them
+    client.cookies.clear()
+    bearer_resp = client.post(
+        "/api/v1/profiles",
+        json={"name": "api-created", "selectors": []},
+        headers={"Authorization": f"Bearer {raw_key}", "Origin": "https://client.example"},
+    )
+    assert bearer_resp.status_code == 201
+
+
+def test_ssrf_port_allowlist_blocks_non_web_ports_by_default():
+    def public_resolver(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    # Default ports 80, 443, 8080, 8443 are allowed
+    assert validate_and_pin_host("https://example.com/", allow_private=False, resolver=public_resolver).port == 443
+    assert validate_and_pin_host("http://example.com:8080/", allow_private=False, resolver=public_resolver).port == 8080
+
+    # Non-web ports like SSH (22) and SMTP (25) are blocked by default
+    with pytest.raises(SSRFBlockedError, match="port"):
+        validate_and_pin_host("93.184.216.34:22", allow_private=False)
+    with pytest.raises(SSRFBlockedError, match="port"):
+        validate_and_pin_host("http://93.184.216.34:25/", allow_private=False)
+
+    # Explicit allow_private permits custom homelab ports
+    pinned = validate_and_pin_host("http://127.0.0.1:9/", allow_private=True)
+    assert pinned.port == 9
+
+
+def test_render_csv_neutralizes_spreadsheet_formulas():
+    fields = {
+        "title": {"value": "=CMD|' /C calc'!A0", "match_mode": "direct", "similarity": 1.0},
+        "note": {"value": "+1+1", "match_mode": "direct", "similarity": 1.0},
+        "neg": {"value": "-2+3", "match_mode": "direct", "similarity": 1.0},
+        "mention": {"value": "@SUM(A1:A2)", "match_mode": "direct", "similarity": 1.0},
+        "price": {"value": "$129.00", "match_mode": "direct", "similarity": 1.0},
+    }
+    csv_text = render_csv(job_id="job_1", url="https://example.com", tier_used="http", fields=fields)
+    rows = list(csv.DictReader(io.StringIO(csv_text)))
+    assert rows[0]["title"] == "'=CMD|' /C calc'!A0"
+    assert rows[0]["note"] == "'+1+1"
+    assert rows[0]["neg"] == "'-2+3"
+    assert rows[0]["mention"] == "'@SUM(A1:A2)"
+    assert rows[0]["price"] == "$129.00"

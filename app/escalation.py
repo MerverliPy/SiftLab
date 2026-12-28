@@ -55,7 +55,7 @@ def has_challenge_signature(status_code: int | None, html: str) -> bool:
 def is_js_shell(html: str) -> bool:
     lowered = html.lower()
     visible = _visible_text_len(html)
-    if visible == 0 and len(html.strip()) > 0:
+    if visible == 0:
         return True
     if visible < 120 and any(marker in lowered for marker in SPA_SHELL_MARKERS):
         return True

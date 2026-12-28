@@ -5,12 +5,23 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from bs4 import BeautifulSoup
+from lxml import etree as lxml_etree
 from lxml import html as lxml_html
 from markdownify import markdownify as md_convert
+
+PROFILE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+class InvalidSelectorError(ValueError):
+    """Raised when a CSS or XPath selector expression has invalid syntax."""
 
 
 def _fingerprint_element(el: Any) -> dict[str, Any]:
@@ -85,13 +96,36 @@ def _load_fingerprints(path: Path) -> dict[str, dict[str, Any]]:
 
 def _save_fingerprints(path: Path, data: dict[str, dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_fp_", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(json.dumps(data, indent=2))
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def validate_profile_key(profile_key: str) -> str:
+    if not isinstance(profile_key, str) or ".." in profile_key or not PROFILE_KEY_RE.match(profile_key):
+        raise ValueError(f"Invalid profile_key: {profile_key!r}")
+    return profile_key
+
+
+def _resolve_fingerprint_path(adaptive_dir: Path, profile_key: str) -> Path:
+    safe_key = validate_profile_key(profile_key)
+    base = Path(adaptive_dir).resolve()
+    candidate = (base / f"{safe_key}.json").resolve()
+    if candidate.parent != base:
+        raise ValueError(f"Invalid profile_key: {profile_key!r}")
+    return candidate
 
 
 def _load_fingerprint_state(
     adaptive_dir: Path | None, profile_key: str
 ) -> tuple[Path | None, dict[str, dict[str, Any]]]:
-    fp_path = (Path(adaptive_dir) / f"{profile_key}.json") if adaptive_dir else None
+    fp_path = _resolve_fingerprint_path(adaptive_dir, profile_key) if adaptive_dir else None
     return fp_path, (_load_fingerprints(fp_path) if fp_path else {})
 
 
@@ -99,7 +133,10 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[A
     """Return (matched_element, can_fingerprint, parent_meta_override)."""
     sel_type = (sel_type or "css").lower()
     if sel_type == "css":
-        return soup.select_one(selector), True, None
+        try:
+            return soup.select_one(selector), True, None
+        except Exception as exc:
+            raise InvalidSelectorError(f"Invalid CSS selector {selector!r}: {exc}") from exc
     if sel_type == "text":
         needle = selector.lower()
         for el in soup.find_all(True):
@@ -112,7 +149,10 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[A
         return None, False, None
     if sel_type == "xpath":
         tree = lxml_html.fromstring(str(soup))
-        matches = tree.xpath(selector)
+        try:
+            matches = tree.xpath(selector)
+        except lxml_etree.XPathError as exc:
+            raise InvalidSelectorError(f"Invalid XPath selector {selector!r}: {exc}") from exc
         if not matches:
             return None, False, None
         first = matches[0]
@@ -222,8 +262,12 @@ def _select_item_containers(
         return []
     if (item_selector_type or "css").lower() == "xpath":
         tree = lxml_html.fromstring(html)
+        try:
+            nodes = tree.xpath(item_selector)
+        except lxml_etree.XPathError as exc:
+            raise InvalidSelectorError(f"Invalid item XPath selector {item_selector!r}: {exc}") from exc
         containers: list[Any] = []
-        for node in tree.xpath(item_selector):
+        for node in nodes:
             if not hasattr(node, "tag"):
                 continue
             wrapper = BeautifulSoup(lxml_html.tostring(node, encoding="unicode"), "html.parser")
@@ -233,7 +277,10 @@ def _select_item_containers(
                 if len(containers) >= limit:
                     break
         return containers
-    return soup.select(item_selector, limit=limit)
+    try:
+        return soup.select(item_selector, limit=limit)
+    except Exception as exc:
+        raise InvalidSelectorError(f"Invalid item CSS selector {item_selector!r}: {exc}") from exc
 
 
 def extract_records(
@@ -315,8 +362,14 @@ def _resolve_item_records(
     return selector_text, row_records
 
 
+def _neutralize_csv_value(val: Any) -> Any:
+    if isinstance(val, str) and val.startswith(CSV_FORMULA_PREFIXES):
+        return f"'{val}"
+    return val
+
+
 def _cell_value(field: dict[str, Any] | None) -> Any:
-    return (field or {}).get("value") or ""
+    return _neutralize_csv_value((field or {}).get("value") or "")
 
 
 def render_csv(
@@ -355,6 +408,28 @@ def render_csv(
     return buf.getvalue()
 
 
+def find_missing_required_fields(
+    records: list[dict[str, dict[str, Any]]],
+    selectors: list[dict[str, Any]],
+) -> list[str]:
+    """Return names of required selectors missing or blank in extracted records."""
+    required_names = [
+        sel["name"] for sel in selectors if sel.get("required") and sel.get("name")
+    ]
+    if not required_names:
+        return []
+    if not records:
+        return required_names
+    missing: list[str] = []
+    first = records[0]
+    for name in required_names:
+        field = first.get(name)
+        val = field.get("value") if field else None
+        if not field or field.get("match_mode") == "missing" or val is None or not str(val).strip():
+            missing.append(name)
+    return missing
+
+
 def render_json(
     job_id: str,
     url: str,
@@ -367,6 +442,7 @@ def render_json(
     fields: dict[str, dict[str, Any]],
     records: list[dict[str, dict[str, Any]]] | None = None,
     item_selector: str | None = None,
+    missing_required_fields: list[str] | None = None,
 ) -> str:
     payload = {
         "job_id": job_id,
@@ -381,6 +457,8 @@ def render_json(
         "markdown_path": f"/api/v1/jobs/{job_id}/artifacts/markdown",
         "html_path": f"/api/v1/jobs/{job_id}/artifacts/html",
     }
+    if missing_required_fields:
+        payload["missing_required_fields"] = missing_required_fields
     selector_text, row_records = _resolve_item_records(fields, records, item_selector)
     if selector_text:
         payload["item_selector"] = selector_text

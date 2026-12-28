@@ -7,11 +7,47 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+DEV_ADMIN_PASSWORD = "dev-admin-password"
+DEV_SESSION_SECRET = "dev-session-secret-change-me"
+DEV_WORKER_TOKEN = "dev-worker-token-change-me"
+PLACEHOLDER_SECRET_PREFIX = "change-me-"
+DEFAULT_SSRF_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_ports(name: str) -> frozenset[int] | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    ports: set[int] = set()
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        port = int(item)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"{name} contains out-of-range port: {port}")
+        ports.add(port)
+    return frozenset(ports) if ports else None
+
+
+def validate_secret_value(name: str, value: str, dev_default: str, *, strict: bool) -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower().startswith(PLACEHOLDER_SECRET_PREFIX):
+        raise ValueError(
+            f"{name} uses an insecure placeholder value; generate a strong secret."
+        )
+    if strict and cleaned == dev_default:
+        raise ValueError(
+            f"{name} must be explicitly configured when SIFTLAB_STRICT_SECRETS=true."
+        )
+    return value
 
 
 @dataclass(frozen=True)
@@ -33,6 +69,7 @@ class Settings:
     process_pool_workers: int
     ssrf_proxy_host: str = "127.0.0.1"
     max_http_response_bytes: int = 10_485_760
+    max_browser_response_bytes: int = 10_485_760
     max_queued_jobs_per_key: int = 50
     ssrf_pipe_idle_timeout_s: float = 60.0
     max_extract_items: int = 500
@@ -41,6 +78,9 @@ class Settings:
     ssrf_proxy_max_headers: int = 100
     ssrf_proxy_max_header_bytes: int = 65536
     min_free_disk_bytes: int = 5_368_709_120
+    cookie_secure: bool = False
+    strict_secrets: bool = False
+    ssrf_allowed_ports: frozenset[int] | None = None
 
     @property
     def db_path(self) -> Path:
@@ -68,11 +108,30 @@ class Settings:
                 f"WORKER_HARD_DEADLINE_S ({worker_deadline}) must be strictly less than "
                 f"APP_HTTP_TIMEOUT_S ({app_timeout}) to prevent phantom concurrency."
             )
+        strict_secrets = _env_bool("SIFTLAB_STRICT_SECRETS", False)
+        admin_password = validate_secret_value(
+            "SIFTLAB_ADMIN_PASSWORD",
+            os.getenv("SIFTLAB_ADMIN_PASSWORD", DEV_ADMIN_PASSWORD),
+            DEV_ADMIN_PASSWORD,
+            strict=strict_secrets,
+        )
+        session_secret = validate_secret_value(
+            "SIFTLAB_SESSION_SECRET",
+            os.getenv("SIFTLAB_SESSION_SECRET", DEV_SESSION_SECRET),
+            DEV_SESSION_SECRET,
+            strict=strict_secrets,
+        )
+        internal_worker_token = validate_secret_value(
+            "INTERNAL_WORKER_TOKEN",
+            os.getenv("INTERNAL_WORKER_TOKEN", DEV_WORKER_TOKEN),
+            DEV_WORKER_TOKEN,
+            strict=strict_secrets,
+        )
         return cls(
             data_dir=Path(os.getenv("SIFTLAB_DATA_DIR", "./data")),
-            admin_password=os.getenv("SIFTLAB_ADMIN_PASSWORD", "dev-admin-password"),
-            session_secret=os.getenv("SIFTLAB_SESSION_SECRET", "dev-session-secret-change-me"),
-            internal_worker_token=os.getenv("INTERNAL_WORKER_TOKEN", "dev-worker-token-change-me"),
+            admin_password=admin_password,
+            session_secret=session_secret,
+            internal_worker_token=internal_worker_token,
             browser_worker_url=os.getenv("BROWSER_WORKER_URL", "http://browser-worker:8001").rstrip("/"),
             http_concurrency=max(1, int(os.getenv("HTTP_CONCURRENCY", "8"))),
             browser_concurrency=max(1, int(os.getenv("BROWSER_CONCURRENCY", "2"))),
@@ -86,6 +145,7 @@ class Settings:
             poll_interval_s=max(0.05, float(os.getenv("POLL_INTERVAL_S", "0.5"))),
             process_pool_workers=max(1, int(os.getenv("PROCESS_POOL_WORKERS", "2"))),
             max_http_response_bytes=max(1024, int(os.getenv("MAX_HTTP_RESPONSE_BYTES", "10485760"))),
+            max_browser_response_bytes=max(1024, int(os.getenv("MAX_BROWSER_RESPONSE_BYTES", "10485760"))),
             max_queued_jobs_per_key=max(1, int(os.getenv("MAX_QUEUED_JOBS_PER_KEY", "50"))),
             ssrf_pipe_idle_timeout_s=max(1.0, float(os.getenv("SSRF_PIPE_IDLE_TIMEOUT_S", "60"))),
             max_extract_items=max(1, int(os.getenv("MAX_EXTRACT_ITEMS", "500"))),
@@ -94,4 +154,7 @@ class Settings:
             ssrf_proxy_max_headers=max(1, int(os.getenv("SSRF_PROXY_MAX_HEADERS", "100"))),
             ssrf_proxy_max_header_bytes=max(1, int(os.getenv("SSRF_PROXY_MAX_HEADER_BYTES", "65536"))),
             min_free_disk_bytes=max(0, int(os.getenv("MIN_FREE_DISK_BYTES", "5368709120"))),
+            cookie_secure=_env_bool("SIFTLAB_COOKIE_SECURE", False),
+            strict_secrets=strict_secrets,
+            ssrf_allowed_ports=_env_ports("SSRF_PROXY_ALLOWED_PORTS"),
         )

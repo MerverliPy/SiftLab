@@ -43,7 +43,8 @@ class HttpBrowserClient:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(f"{self.base_url}/internal/health", headers=self._headers)
                 if resp.status_code == 200:
-                    return {"status": "online", **resp.json()}
+                    data = resp.json()
+                    return {**data, "status": "online", "worker_status": data.get("status")}
                 return {"status": "unhealthy", "http_status": resp.status_code}
         except Exception as exc:
             return {"status": "unavailable", "error": str(exc)}
@@ -55,15 +56,18 @@ class HttpBrowserClient:
         tier: str,
         wait_for_selector: str | None = None,
         deadline_ms: int | None = None,
+        max_response_bytes: int | None = None,
     ) -> dict[str, Any]:
         effective_deadline = deadline_ms or int(self.worker_hard_deadline_s * 1000)
-        payload = {
+        payload: dict[str, Any] = {
             "job_id": job_id,
             "url": url,
             "tier": tier,
             "wait_for_selector": wait_for_selector,
             "deadline_ms": effective_deadline,
         }
+        if max_response_bytes is not None:
+            payload["max_response_bytes"] = max_response_bytes
         try:
             async with httpx.AsyncClient(timeout=self.app_http_timeout_s) as client:
                 resp = await client.post(

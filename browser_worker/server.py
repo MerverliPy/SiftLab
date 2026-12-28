@@ -20,6 +20,7 @@ class FetchRequest(BaseModel):
     tier: str = Field(..., pattern="^(dynamic|stealth)$")
     wait_for_selector: str | None = None
     deadline_ms: int = Field(default=45000, ge=1000, le=120000)
+    max_response_bytes: int | None = Field(default=None, ge=1024)
 
 
 def _rss_mb() -> float:
@@ -31,13 +32,34 @@ def _rss_mb() -> float:
         return 0.0
 
 
+DEV_WORKER_TOKEN = "dev-worker-token-change-me"
+PLACEHOLDER_SECRET_PREFIX = "change-me-"
+
+
+def _validate_worker_token(token: str) -> str:
+    strict = os.getenv("SIFTLAB_STRICT_SECRETS", "").strip().lower() in {"1", "true", "yes", "on"}
+    cleaned = token.strip()
+    if not cleaned or cleaned.lower().startswith(PLACEHOLDER_SECRET_PREFIX):
+        raise ValueError(
+            "INTERNAL_WORKER_TOKEN uses an insecure placeholder value; generate a strong secret."
+        )
+    if strict and cleaned == DEV_WORKER_TOKEN:
+        raise ValueError(
+            "INTERNAL_WORKER_TOKEN must be explicitly configured when SIFTLAB_STRICT_SECRETS=true."
+        )
+    return token
+
+
 def create_worker_app(
     worker_token: str | None = None,
     max_browsers: int | None = None,
     fetch_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
 ) -> FastAPI:
-    expected_token = worker_token or os.getenv("INTERNAL_WORKER_TOKEN", "dev-worker-token-change-me")
+    expected_token = _validate_worker_token(
+        worker_token if worker_token is not None else os.getenv("INTERNAL_WORKER_TOKEN", DEV_WORKER_TOKEN)
+    )
     cap = max_browsers if max_browsers is not None else max(1, int(os.getenv("BROWSER_CONCURRENCY", "2")))
+    default_max_bytes = max(1024, int(os.getenv("MAX_BROWSER_RESPONSE_BYTES", "10485760")))
     registry = SubprocessRegistry()
     runner = fetch_runner or registry.run_fetch
 
@@ -78,6 +100,7 @@ def create_worker_app(
                 tier=req.tier,
                 wait_for_selector=req.wait_for_selector,
                 deadline_ms=req.deadline_ms,
+                max_response_bytes=req.max_response_bytes or default_max_bytes,
             )
             state["requests_served"] += 1
             return JSONResponse(status_code=200, content=result)

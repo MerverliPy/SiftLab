@@ -68,7 +68,7 @@ SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host R
   - **Web UI Router:** Server-rendered dark-slate dashboard, job monitor (HTMX 2s polling while active), Selector Lab, Profiles, API Keys, Settings.
   - **REST API Router (`/api/v1/*`):** Full programmatic access for job creation, status/trace inspection, profile management, and artifact downloads.
   - **Auth Middleware:** Session cookie for admin UI (`SIFTLAB_ADMIN_PASSWORD`) + SHA-256 hashed Bearer API keys (`sfl_...`) for API clients.
-  - **Narrow Adapter Interfaces:** `JobStore`, `BrowserClient`, and `ArtifactStore` protocols keep business logic decoupled so `v0.3.0`'s optional Postgres/Redis profile stays additive.
+  - **Narrow Adapter Interfaces:** `JobStore`, `BrowserClient`, and `ArtifactStore` protocols keep business logic decoupled so storage, browser, and artifact backends remain cleanly swappable.
   - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with every `SqliteJobStore` call offloaded via `asyncio.to_thread()`, bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), lease renewal heartbeats, ownership-guarded completion, bounded busy-worker requeue, timeouts, and authoritative cancellation flags.
   - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound BeautifulSoup/lxml matching, adaptive attribute (`SelectorSpec.attr`) & byte-capped JSON-LD/OpenGraph metadata extraction (`app/parser.py`), and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling. Worker processes return adaptive fingerprint deltas without touching disk; the main process merges and persists them atomically only for `completed` jobs under a shared `asyncio.Lock` (also shared with `/api/v1/lab/test` and profile deletion).
   - **Smart Escalation Router:** Orchestrates Tier 1 (`http`) → Tier 2 (`dynamic`) → Tier 3 (`stealth`) fallback logic and persists an attempt-by-attempt trace.
@@ -86,7 +86,7 @@ SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host R
   - Concurrency semaphore (`BROWSER_CONCURRENCY=2`); returns **`429 Too Many Requests` + `Retry-After`** when saturated.
   - **Deadline & Cancellation Contract:** `worker_hard_deadline < app_http_timeout` (5–10 s margin) so the worker always aborts before `app` gives up, preventing phantom concurrency. Supports `DELETE /internal/fetch/{job_id}` for immediate cancellation.
   - **Deterministic Process Reaping:** Per-job subprocess/context execution with `os.killpg` cleanup on timeout/cancel reclaims 100% of Chromium RSS deterministically—replacing the arbitrary 50-request container bounce.
-  - Stateless `GET <url>` + optional `wait_for_selector` in `v0.1.0` (no cookies or secrets persisted inside the browser worker).
+  - Stateless `GET <url>` + optional `wait_for_selector` (no cookies or secrets persisted inside the browser worker).
 - **Graceful Degradation:** If `siftlab-browser` is stopped, omitted, or unhealthy, `siftlab-app` reports `browser_worker: unavailable` on `/health` and continues serving Tier 1 (`http`) jobs normally.
 
 ---

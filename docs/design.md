@@ -77,7 +77,7 @@ Shows *what happened and why*, plus tabbed export viewers and one-click download
   1. `Tier 1 (HTTP)` → `200 OK`, `1.8 KB`, `142 ms` — *Escalated: JS shell detected (`<div id="root">` with 14 visible chars)*
   2. `Tier 2 (Dynamic)` → `200 OK`, `84.2 KB`, `1,920 ms` — *Succeeded: DOM rendered cleanly*
 - **Output Tabs** (client-side tabs using already-captured artifacts):
-  - `Markdown` (rendered preview + copy button) — `<script>`/`<style` stripped, LLM/RAG-ready
+  - `Markdown` (rendered preview + copy button) — `<script>`/`<style>` stripped, LLM/RAG-ready
   - `JSON` (syntax-highlighted trace + extracted fields)
   - `CSV` (flat table + download) — single-record or multi-row when using `item_selector` profile
   - `Raw HTML` (source snapshot preview + download, served with `Content-Sandbox` + `nosniff`)
@@ -122,7 +122,7 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 - **System Health panel:** `app` version (matches GitHub Release tag), `browser-worker` status/active browsers/`max_browsers` (plus `429` backpressure counter), SQLite size, disk usage, and SSRF policy badge (`Private Networks: Blocked` / `Allowed`).
 - **Retention:** Configurable artifact cleanup age (e.g., default `30 days` via `ARTIFACT_RETENTION_DAYS`); read-only `JOB_RETENTION_DAYS` setting for job queue pruning (`default=90`, `0` disables).
 - **Trusted Proxies:** Comma-separated list of trusted proxy IPs/CIDRs (e.g., `127.0.0.1,::1,testclient`) configured via `SIFTLAB_TRUSTED_PROXIES`. Forwarded header fields (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are only honored when the request peer matches a trusted proxy.
-- **SSRF Proxy Token:** Optional `INTERNAL_WORKER_TOKEN`-scoped token (`sfl_...`) for theconnect-time IP-pinning egress proxy; when set, `CONNECT` and `GET` requests require `Proxy-Authorization: Basic <b64(siftlab:<token>)` or receive `407 Proxy Authentication Required`.
+- **SSRF Proxy Token:** Optional `INTERNAL_WORKER_TOKEN`-scoped token (wired to `INTERNAL_WORKER_TOKEN` in `docker-compose.yml`) for the connect-time IP-pinning egress proxy; when set, `CONNECT` and `GET` requests require `Proxy-Authorization: Basic <b64(siftlab:<token>)` or receive `407 Proxy Authentication Required`.
 
 ---
 
@@ -177,7 +177,7 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 Clean article/main-content Markdown stripped of `<script>`, `<style>`, `<noscript>`, `<svg>`, `<nav>`, and `<footer>` boilerplate (preferring `<main>` or `<article>` when present)—ready to paste directly into LLMs or RAG pipelines.
 
 ### `result.csv`
-Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data row per completed job using a single-record profile in `v0.1.0`. (Repeating list rows arrive in `v0.2.0`.)
+Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data row per completed job using a single-record profile, or multiple rows (with `row_index`) when using a repeating `item_selector` profile.
 
 ---
 

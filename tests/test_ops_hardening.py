@@ -101,6 +101,37 @@ async def test_browser_worker_enforces_max_response_bytes(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_run_fetch_passes_deadline_ms_to_child_stdin(monkeypatch):
+    echo_child_script = (
+        "import json, sys\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "out = {'ok': True, 'status_code': 200, 'final_url': req['url'], 'html': '', 'duration_ms': 1, "
+        "'deadline_ms': req.get('deadline_ms'), 'goto_timeout_ms': req.get('goto_timeout_ms'), "
+        "'selector_timeout_ms': req.get('selector_timeout_ms')}\n"
+        "sys.stdout.write(json.dumps(out))\n"
+    )
+    monkeypatch.setattr(worker_proc_module, "_CHILD_SCRIPT", echo_child_script)
+
+    reg = SubprocessRegistry()
+    res = await reg.run_fetch(
+        job_id="job_deadline",
+        url="https://example.com/slow",
+        tier="dynamic",
+        deadline_ms=10000,
+    )
+    assert res["ok"] is True
+    assert res["deadline_ms"] == 10000
+    assert res["goto_timeout_ms"] == 7000
+    assert res["selector_timeout_ms"] == 3000
+
+
+def test_compose_browser_healthcheck_does_not_pass_worker_token_in_curl_argv():
+    compose_text = (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "X-Worker-Token: ${INTERNAL_WORKER_TOKEN}" not in compose_text
+    assert "os.environ['INTERNAL_WORKER_TOKEN']" in compose_text
+
+
+@pytest.mark.asyncio
 async def test_browser_worker_enforces_stdout_cap_even_if_child_ignores_limit(monkeypatch):
     rogue_child_script = (
         "import sys\n"

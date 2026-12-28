@@ -14,6 +14,25 @@ from typing import Any
 BROWSER_MAX_BYTES_ERROR = "Response exceeded max_browser_response_bytes"
 DEFAULT_MAX_BROWSER_RESPONSE_BYTES = 10_485_760
 _STDOUT_ENVELOPE_OVERHEAD = 8192
+_CHILD_GOTO_TIMEOUT_CAP_MS = 35000
+_CHILD_SELECTOR_TIMEOUT_CAP_MS = 15000
+_CHILD_MIN_TIMEOUT_MS = 1000
+
+
+def compute_child_timeouts(deadline_ms: int) -> tuple[int, int]:
+    """Scale child goto/selector timeouts to stay within the job deadline."""
+    deadline_ms = int(deadline_ms)
+    goto_timeout_ms = min(
+        _CHILD_GOTO_TIMEOUT_CAP_MS,
+        max(_CHILD_MIN_TIMEOUT_MS, deadline_ms * 7 // 10),
+    )
+    selector_timeout_ms = min(
+        _CHILD_SELECTOR_TIMEOUT_CAP_MS,
+        max(_CHILD_MIN_TIMEOUT_MS, deadline_ms - goto_timeout_ms),
+    )
+    if deadline_ms >= 2 * _CHILD_MIN_TIMEOUT_MS:
+        selector_timeout_ms = min(selector_timeout_ms, deadline_ms - goto_timeout_ms)
+    return goto_timeout_ms, selector_timeout_ms
 
 
 def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
@@ -40,6 +59,8 @@ url = req["url"]
 tier = req["tier"]
 wait_for = req.get("wait_for_selector")
 max_response_bytes = req.get("max_response_bytes")
+goto_timeout_ms = int(req.get("goto_timeout_ms", 35000))
+selector_timeout_ms = int(req.get("selector_timeout_ms", 15000))
 proxy = os.getenv("SSRF_EGRESS_PROXY") or None
 proxy_token = (os.getenv("SSRF_PROXY_TOKEN") or "").strip() or None
 t0 = time.monotonic()
@@ -54,7 +75,7 @@ if proxy:
 try:
     if tier == "stealth":
         from scrapling.fetchers import StealthyFetcher
-        kwargs = {"headless": True, "network_idle": True}
+        kwargs = {"headless": True, "network_idle": True, "timeout": goto_timeout_ms}
         if proxy_config:
             kwargs["proxy"] = proxy_config
         if wait_for:
@@ -73,9 +94,9 @@ try:
             try:
                 context = browser.new_context()
                 pg = context.new_page()
-                resp = pg.goto(url, wait_until="networkidle", timeout=35000)
+                resp = pg.goto(url, wait_until="networkidle", timeout=goto_timeout_ms)
                 if wait_for:
-                    pg.wait_for_selector(wait_for, timeout=15000)
+                    pg.wait_for_selector(wait_for, timeout=selector_timeout_ms)
                 html = pg.content()
                 status = resp.status if resp is not None else 200
                 final_url = pg.url
@@ -154,12 +175,16 @@ class SubprocessRegistry:
             **popen_kwargs,
         )
         self._procs[job_id] = proc
+        goto_timeout_ms, selector_timeout_ms = compute_child_timeouts(deadline_ms)
         payload = json.dumps(
             {
                 "url": url,
                 "tier": tier,
                 "wait_for_selector": wait_for_selector,
                 "max_response_bytes": effective_max_bytes,
+                "deadline_ms": deadline_ms,
+                "goto_timeout_ms": goto_timeout_ms,
+                "selector_timeout_ms": selector_timeout_ms,
             }
         ).encode("utf-8")
 

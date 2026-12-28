@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.browser_client import HttpBrowserClient
 from browser_worker.server import create_worker_app
+from browser_worker.worker_proc import compute_child_timeouts
 
 
 def test_worker_rejects_missing_or_wrong_token():
@@ -71,6 +72,21 @@ def test_worker_cancel_endpoint_returns_json():
     resp = client.delete("/internal/fetch/missing-job", headers={"X-Worker-Token": "secret-tok"})
     assert resp.status_code == 200
     assert resp.json() == {"cancelled": False, "job_id": "missing-job"}
+
+
+def test_compute_child_timeouts_scales_with_deadline_ms():
+    assert compute_child_timeouts(10000) == (7000, 3000)
+
+    goto_45s, selector_45s = compute_child_timeouts(45000)
+    assert (goto_45s, selector_45s) == (31500, 13500)
+    assert goto_45s <= 35000
+    assert selector_45s <= 15000
+
+    for deadline_ms in (2000, 3000, 5000, 10000, 25000, 45000, 60000):
+        goto_ms, selector_ms = compute_child_timeouts(deadline_ms)
+        assert goto_ms > 0
+        assert selector_ms > 0
+        assert goto_ms + selector_ms <= deadline_ms
 
 
 @pytest.mark.asyncio

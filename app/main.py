@@ -507,6 +507,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             )
         except InvalidSelectorError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        metadata = await asyncio.to_thread(extract_embedded_metadata, html)
         if body.auto_save and fp_updates:
             async with adaptive_write_lock:
                 await asyncio.to_thread(
@@ -515,7 +516,6 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                     body.profile_key,
                     fp_updates,
                 )
-        metadata = await asyncio.to_thread(extract_embedded_metadata, html)
         items = [{"row_index": idx, "fields": rec} for idx, rec in enumerate(records)]
         return {
             "job_id": body.job_id,

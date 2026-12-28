@@ -266,9 +266,9 @@ class JobRunner:
                         self.store.sweep_expired_jobs,
                         self.settings.job_retention_days,
                     )
-                    profiles = await asyncio.to_thread(self.store.list_profiles)
-                    valid_profile_ids = {p["id"] for p in profiles}
                     async with self._adaptive_write_lock:
+                        profiles = await asyncio.to_thread(self.store.list_profiles)
+                        valid_profile_ids = {p["id"] for p in profiles}
                         await asyncio.to_thread(
                             reap_orphan_fingerprints,
                             self.settings.adaptive_dir,
@@ -653,12 +653,17 @@ class JobRunner:
                 return
             if final_state == "completed" and parsed.get("fingerprint_updates"):
                 async with self._adaptive_write_lock:
-                    await asyncio.to_thread(
-                        merge_and_save_fingerprints,
-                        self.settings.adaptive_dir,
-                        profile_key,
-                        parsed["fingerprint_updates"],
+                    should_save = (
+                        profile is None
+                        or await asyncio.to_thread(self.store.get_profile, profile_key) is not None
                     )
+                    if should_save:
+                        await asyncio.to_thread(
+                            merge_and_save_fingerprints,
+                            self.settings.adaptive_dir,
+                            profile_key,
+                            parsed["fingerprint_updates"],
+                        )
             await asyncio.to_thread(self.artifacts.save_text, job_id, "content.md", parsed["markdown"])
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.json", parsed["json_text"])
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.csv", parsed["csv_text"])

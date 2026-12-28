@@ -1175,6 +1175,43 @@ async def test_runner_emits_embedded_metadata_in_result_json(tmp_path: Path, mon
     assert "metadata" not in plain_json
 
 
+async def test_runner_does_not_resurrect_fingerprint_for_profile_deleted_mid_job(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="mid-delete",
+        description="",
+        target_url_pattern="",
+        selectors=[{"name": "title", "selector": "h1.t", "type": "css", "adaptive": True}],
+    )
+    job = store.create_job("https://example.com/mid-delete", mode="http", profile_id=profile["id"])
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        # Simulate DELETE /api/v1/profiles/{id} completing while the fetch is in flight
+        store.delete_profile(profile["id"])
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": "<html><body><h1 class='t'>Ghost Title</h1><p>Enough body text for tier 1.</p></body></html>",
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert not (settings.adaptive_dir / f"{profile['id']}.json").exists()
+
+
+
 
 
 

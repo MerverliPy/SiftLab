@@ -55,9 +55,12 @@ def _similarity_score(fp: dict[str, Any], candidate: Any) -> float:
     if candidate.name == fp.get("tag"):
         score += 0.25
 
-    # Exact id / aria-label / data-testid / semantic meta attributes
+    # Exact id / aria-label / data-testid / semantic meta identity attributes
     fp_attrs = fp.get("attrs", {})
     cand_attrs = getattr(candidate, "attrs", {}) or {}
+    for identity_key in ("name", "property", "itemprop"):
+        if identity_key in fp_attrs and str(cand_attrs.get(identity_key, "")) != str(fp_attrs[identity_key]):
+            return 0.0
     for key, weight in (
         ("id", 0.30),
         ("data-testid", 0.20),
@@ -422,6 +425,10 @@ def extract_records(
     return records
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
 def _extract_embedded_metadata_from_soup(soup: BeautifulSoup) -> dict[str, Any]:
     """Extract byte-capped JSON-LD blocks, OpenGraph/Twitter meta tags, and canonical URL."""
     json_ld: list[Any] = []
@@ -449,8 +456,8 @@ def _extract_embedded_metadata_from_soup(soup: BeautifulSoup) -> dict[str, Any]:
             truncated = True
             continue
         try:
-            parsed = json.loads(raw_text)
-        except ValueError:
+            parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
             continue
         if isinstance(parsed, list):
             for entry in parsed:

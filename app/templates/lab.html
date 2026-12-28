@@ -137,28 +137,58 @@
       }
     }
     async function saveProfile() {
-      const name = document.getElementById('profile-name').value.trim();
-      if (!name) return alert('Enter a profile name');
-      const selectors = JSON.parse(document.getElementById('lab-selectors').value);
-      const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
-      const itemSelectorType = document.getElementById('lab-item-selector-type').value;
-      const endpoint = editingProfileId
-        ? '/api/v1/profiles/' + encodeURIComponent(editingProfileId)
-        : '/api/v1/profiles';
-      const method = editingProfileId ? 'PATCH' : 'POST';
-      const res = await fetch(endpoint, {
-        method,
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
+      const out = document.getElementById('lab-output');
+      try {
+        const name = document.getElementById('profile-name').value.trim();
+        if (!name) return alert('Enter a profile name');
+        const selectors = JSON.parse(document.getElementById('lab-selectors').value);
+        const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
+        const itemSelectorType = document.getElementById('lab-item-selector-type').value;
+        const endpoint = editingProfileId
+          ? '/api/v1/profiles/' + encodeURIComponent(editingProfileId)
+          : '/api/v1/profiles';
+        const method = editingProfileId ? 'PATCH' : 'POST';
+        const payload = {
           name,
-          description: 'Created in Selector Lab',
-          target_url_pattern: {{ selected_job.url | tojson }},
           selectors,
           item_selector: itemSelector,
           item_selector_type: itemSelectorType
-        })
-      });
-      document.getElementById('lab-output').textContent = JSON.stringify(await res.json(), null, 2);
+        };
+        if (!editingProfileId) {
+          Object.assign(payload, {
+            description: 'Created in Selector Lab',
+            target_url_pattern: {{ selected_job.url | tojson }}
+          });
+        }
+        const res = await fetch(endpoint, {
+          method,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        if (res.ok && data && data.id) {
+          const sel = document.getElementById('lab-profile-select');
+          const idx = LAB_PROFILES.findIndex(p => p.id === data.id);
+          if (idx >= 0) {
+            LAB_PROFILES[idx] = data;
+          } else {
+            LAB_PROFILES.unshift(data);
+            const opt = document.createElement('option');
+            opt.value = data.id;
+            opt.textContent = data.name;
+            sel.appendChild(opt);
+          }
+          for (const opt of sel.options) {
+            if (opt.value === data.id) opt.textContent = data.name;
+          }
+          editingProfileId = data.id;
+          sel.value = data.id;
+          document.getElementById('lab-save-profile-btn').textContent = 'Update Profile';
+        }
+      } catch (e) {
+        out.textContent = 'Error: ' + e;
+      }
     }
   </script>
   {% else %}

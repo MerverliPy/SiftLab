@@ -689,5 +689,51 @@ def test_extract_embedded_metadata_skips_malformed_and_enforces_byte_and_count_c
     assert 0 < len(meta_total["json_ld"]) < 8
 
 
+def test_extract_embedded_metadata_handles_deep_recursion_and_nan_constants():
+    deep_nesting = ("[" * 5000) + ("]" * 5000)
+    html = (
+        "<html><head>"
+        f'<script type="application/ld+json">{deep_nesting}</script>'
+        '<script type="application/ld+json">{"@type":"Product","price":NaN}</script>'
+        '<script type="application/ld+json">{"@type":"Product","price":Infinity}</script>'
+        '<script type="application/ld+json">{"@type":"Product","name":"Safe Product"}</script>'
+        "</head><body></body></html>"
+    )
+    meta = parser_module.extract_embedded_metadata(html)
+    assert meta["json_ld"] == [{"@type": "Product", "name": "Safe Product"}]
+    # Must be strict RFC-compliant JSON (allow_nan=False)
+    json.dumps(meta, allow_nan=False)
+
+
+def test_adaptive_relocation_rejects_mismatched_meta_identity_attribute(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    selectors = [
+        {"name": "meta_price", "selector": "meta.price-meta", "type": "css", "attr": "content", "adaptive": True},
+    ]
+    original_html = (
+        '<html><head><meta class="price-meta" property="og:price:amount" content="49.99" /></head><body></body></html>'
+    )
+    first = extract_fields(
+        html=original_html,
+        selectors=selectors,
+        profile_key="prof_meta_guard",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert first["meta_price"]["value"] == "49.99"
+
+    # Price meta disappears; unrelated og:title meta remains in <head>
+    changed_html = '<html><head><meta property="og:title" content="Wrong Title" /></head><body></body></html>'
+    second = extract_fields(
+        html=changed_html,
+        selectors=selectors,
+        profile_key="prof_meta_guard",
+        adaptive_dir=adaptive_dir,
+        auto_save=False,
+    )
+    assert second["meta_price"] == {"value": None, "match_mode": "missing", "similarity": 0.0}
+
+
+
 
 

@@ -524,3 +524,20 @@ def test_ui_lab_renders_profile_loader_with_safe_json_and_patch_support(tmp_path
     assert "auto_save: true" not in resp.text
 
 
+def test_ui_lab_patch_preserves_description_updates_state_and_catches_errors(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("https://example.com/product", mode="http")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(f"/lab?job_id={job['id']}")
+    assert resp.status_code == 200
+    save_fn = resp.text.split("async function saveProfile()", 1)[1].split("</script>", 1)[0]
+    assert "try {" in save_fn
+    assert "if (!editingProfileId)" in save_fn
+    assert "LAB_PROFILES" in save_fn
+
+
+

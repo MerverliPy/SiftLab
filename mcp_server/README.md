@@ -16,12 +16,15 @@ It does **not** access SQLite, `/data`, or any `app/` code. Logs are written to
 
 ## Tools
 
-- `siftlab_scrape(url, mode="auto", profile_id=None, wait_for_selector=None, poll_timeout_s=60)`
+- `siftlab_scrape(url, mode="auto", profile_id=None, wait_for_selector=None, poll_timeout_s=60, preview_max_bytes=4096)` *(bounded `0..32768`)*
 - `siftlab_get_job(job_id)`
+- `siftlab_list_jobs(limit=20, status=None)` *(clamped `1..200`)*
+- `siftlab_cancel_job(job_id)`
 - `siftlab_get_artifact(job_id, artifact="markdown", max_bytes=32768, offset=0)`
+- `siftlab_lab_test(job_id, selectors, item_selector=None, item_selector_type="css", profile_key="lab_preview", auto_save=False)` *(selectors support optional `attr`, e.g. `href`, `src`, `content`, `datetime`; setting `auto_save=True` requires `profiles:write`)*
 - `siftlab_list_profiles()`
 - `siftlab_get_profile(profile_id)`
-- `siftlab_save_profile(name, selectors, item_selector=None, item_selector_type="css", profile_id=None)`
+- `siftlab_save_profile(name, selectors, item_selector=None, item_selector_type="css", profile_id=None)` *(selectors support optional `attr`)*
 
 ## OpenCode config on `dev-host`
 

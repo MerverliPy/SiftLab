@@ -20,6 +20,7 @@ SERVER_VERSION = "0.2.5"
 LOG_PREFIX = "[siftlab-mcp]"
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "blocked", "cancelled"})
+VALID_JOB_STATUSES = frozenset({"queued", "running", "completed", "failed", "blocked", "cancelled"})
 POLL_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 DEFAULT_POLL_TIMEOUT_S = 60
 DEFAULT_MODE = "auto"
@@ -27,13 +28,20 @@ DEFAULT_ARTIFACT = "markdown"
 DEFAULT_ARTIFACT_MAX_BYTES = 32768
 DEFAULT_ITEM_SELECTOR_TYPE = "css"
 DEFAULT_SELECTOR_TYPE = "css"
+DEFAULT_LAB_PROFILE_KEY = "lab_preview"
+DEFAULT_LIST_JOBS_LIMIT = 20
+MAX_LIST_JOBS_LIMIT = 200
 MARKDOWN_PREVIEW_MAX_BYTES = 4096
+MAX_MARKDOWN_PREVIEW_BYTES = 32768
 ARTIFACT_NAMES = frozenset({"html", "markdown", "json", "csv"})
 MISSING_REQUIRED_ARGUMENT_ERROR = "Missing or invalid required argument"
 
 TOOL_SCRAPE = "siftlab_scrape"
 TOOL_GET_JOB = "siftlab_get_job"
+TOOL_LIST_JOBS = "siftlab_list_jobs"
+TOOL_CANCEL_JOB = "siftlab_cancel_job"
 TOOL_GET_ARTIFACT = "siftlab_get_artifact"
+TOOL_LAB_TEST = "siftlab_lab_test"
 TOOL_LIST_PROFILES = "siftlab_list_profiles"
 TOOL_GET_PROFILE = "siftlab_get_profile"
 TOOL_SAVE_PROFILE = "siftlab_save_profile"
@@ -41,7 +49,10 @@ TOOL_SAVE_PROFILE = "siftlab_save_profile"
 TOOL_HANDLER_NAMES = {
     TOOL_SCRAPE: "_tool_scrape",
     TOOL_GET_JOB: "_tool_get_job",
+    TOOL_LIST_JOBS: "_tool_list_jobs",
+    TOOL_CANCEL_JOB: "_tool_cancel_job",
     TOOL_GET_ARTIFACT: "_tool_get_artifact",
+    TOOL_LAB_TEST: "_tool_lab_test",
     TOOL_LIST_PROFILES: "_tool_list_profiles",
     TOOL_GET_PROFILE: "_tool_get_profile",
     TOOL_SAVE_PROFILE: "_tool_save_profile",
@@ -56,6 +67,10 @@ SELECTOR_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": ["css", "xpath", "text"],
             "default": DEFAULT_SELECTOR_TYPE,
+        },
+        "attr": {
+            "type": ["string", "null"],
+            "description": "Optional HTML attribute to extract (e.g. href, src, content, datetime)",
         },
         "adaptive": {"type": "boolean", "default": True},
         "required": {"type": "boolean", "default": False},
@@ -85,6 +100,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "number",
                     "default": DEFAULT_POLL_TIMEOUT_S,
                 },
+                "preview_max_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_MARKDOWN_PREVIEW_BYTES,
+                    "default": MARKDOWN_PREVIEW_MAX_BYTES,
+                },
             },
             "required": ["url"],
         },
@@ -99,6 +120,63 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
             "required": ["job_id"],
+        },
+    },
+    {
+        "name": TOOL_LIST_JOBS,
+        "description": "List recent SiftLab scrape jobs with optional status filtering.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIST_JOBS_LIMIT,
+                    "default": DEFAULT_LIST_JOBS_LIMIT,
+                },
+                "status": {
+                    "type": ["string", "null"],
+                    "enum": [*sorted(VALID_JOB_STATUSES), None],
+                },
+            },
+        },
+    },
+    {
+        "name": TOOL_CANCEL_JOB,
+        "description": "Request cancellation of a queued or running SiftLab scrape job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+        },
+    },
+    {
+        "name": TOOL_LAB_TEST,
+        "description": (
+            "Test CSS, XPath, or text selectors against a captured job's raw.html snapshot "
+            "without re-fetching the target URL, returning fields, items, and embedded metadata."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string"},
+                "selectors": {"type": "array", "items": SELECTOR_SCHEMA},
+                "item_selector": {"type": ["string", "null"]},
+                "item_selector_type": {
+                    "type": "string",
+                    "enum": ["css", "xpath"],
+                    "default": DEFAULT_ITEM_SELECTOR_TYPE,
+                },
+                "profile_key": {
+                    "type": "string",
+                    "default": DEFAULT_LAB_PROFILE_KEY,
+                },
+                "auto_save": {
+                    "type": "boolean",
+                    "default": False,
+                },
+            },
+            "required": ["job_id", "selectors"],
         },
     },
     {
@@ -378,6 +456,13 @@ class SiftLabMcpServer:
             or poll_timeout_s < 0
         ):
             raise ToolError("Invalid poll_timeout_s; must be a non-negative number")
+        preview_max_bytes = self._require_int(
+            arguments, "preview_max_bytes", MARKDOWN_PREVIEW_MAX_BYTES
+        )
+        if preview_max_bytes > MAX_MARKDOWN_PREVIEW_BYTES:
+            raise ToolError(
+                f"Invalid preview_max_bytes; must be <= {MAX_MARKDOWN_PREVIEW_BYTES}"
+            )
 
         job_request: dict[str, Any] = {"url": url, "mode": mode}
         if profile_id is not None:
@@ -402,17 +487,21 @@ class SiftLabMcpServer:
                 extra={"job": summary, "timed_out": True},
             )
         if summary["status"] == "completed":
-            try:
-                preview = self._fetch_artifact(
-                    job_id, DEFAULT_ARTIFACT, MARKDOWN_PREVIEW_MAX_BYTES, 0
-                )
-            except ToolError as exc:
-                summary["markdown_preview"] = None
-                summary["markdown_error"] = exc.detail
+            if preview_max_bytes == 0:
+                summary["markdown_preview"] = ""
+                summary["markdown_truncated"] = False
             else:
-                summary["markdown_preview"] = preview["text"]
-                summary["markdown_truncated"] = preview["truncated"]
-                summary["markdown_total_bytes"] = preview["total_bytes"]
+                try:
+                    preview = self._fetch_artifact(
+                        job_id, DEFAULT_ARTIFACT, preview_max_bytes, 0
+                    )
+                except ToolError as exc:
+                    summary["markdown_preview"] = None
+                    summary["markdown_error"] = exc.detail
+                else:
+                    summary["markdown_preview"] = preview["text"]
+                    summary["markdown_truncated"] = preview["truncated"]
+                    summary["markdown_total_bytes"] = preview["total_bytes"]
         return summary
 
     def _poll_job(
@@ -465,6 +554,49 @@ class SiftLabMcpServer:
     def _tool_get_job(self, arguments: dict[str, Any]) -> dict[str, Any]:
         job_id = self._require_string(arguments, "job_id")
         return self._request_json("GET", f"/api/v1/jobs/{job_id}")
+
+    def _tool_list_jobs(self, arguments: dict[str, Any]) -> Any:
+        limit = self._require_int(arguments, "limit", DEFAULT_LIST_JOBS_LIMIT)
+        if limit < 1 or limit > MAX_LIST_JOBS_LIMIT:
+            raise ToolError(
+                f"Invalid argument limit; must be between 1 and {MAX_LIST_JOBS_LIMIT}"
+            )
+        params: dict[str, Any] = {"limit": limit}
+        status = arguments.get("status")
+        if status is not None:
+            if not isinstance(status, str) or status not in VALID_JOB_STATUSES:
+                raise ToolError(
+                    f"Invalid argument status; expected one of {', '.join(sorted(VALID_JOB_STATUSES))}"
+                )
+            params["status"] = status
+        return self._request_json("GET", "/api/v1/jobs", params=params)
+
+    def _tool_cancel_job(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        job_id = self._require_string(arguments, "job_id")
+        return self._request_json("POST", f"/api/v1/jobs/{job_id}/cancel")
+
+    def _tool_lab_test(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        job_id = self._require_string(arguments, "job_id")
+        selectors = arguments.get("selectors")
+        if not isinstance(selectors, list):
+            raise ToolError(f"{MISSING_REQUIRED_ARGUMENT_ERROR}: selectors")
+        profile_key = arguments.get("profile_key") or DEFAULT_LAB_PROFILE_KEY
+        if not isinstance(profile_key, str):
+            raise ToolError("Invalid profile_key; must be a string")
+        auto_save = arguments.get("auto_save", False)
+        if not isinstance(auto_save, bool):
+            raise ToolError("Invalid auto_save; must be a boolean")
+        body: dict[str, Any] = {
+            "job_id": job_id,
+            "selectors": selectors,
+            "item_selector": arguments.get("item_selector"),
+            "item_selector_type": (
+                arguments.get("item_selector_type") or DEFAULT_ITEM_SELECTOR_TYPE
+            ),
+            "profile_key": profile_key,
+            "auto_save": auto_save,
+        }
+        return self._request_json("POST", "/api/v1/lab/test", json_body=body)
 
     def _tool_get_artifact(self, arguments: dict[str, Any]) -> dict[str, Any]:
         job_id = self._require_string(arguments, "job_id")

@@ -20,6 +20,9 @@ EXPECTED_TOOLS = {
     "siftlab_list_profiles",
     "siftlab_get_profile",
     "siftlab_save_profile",
+    "siftlab_lab_test",
+    "siftlab_list_jobs",
+    "siftlab_cancel_job",
 }
 
 
@@ -640,3 +643,138 @@ def test_create_client_sets_base_url_and_bearer_authorization():
 
     assert seen["authorization"] == f"Bearer {API_KEY}"
     assert seen["url"] == f"{BASE_URL}/api/v1/profiles"
+
+
+def test_tools_list_includes_v030_parity_tools_and_attr_schema():
+    server = _make_server(lambda req: httpx.Response(500))
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
+    assert listed is not None
+    by_name = {tool["name"]: tool for tool in listed["result"]["tools"]}
+    assert EXPECTED_TOOLS.issubset(by_name.keys())
+    save_sel_props = by_name["siftlab_save_profile"]["inputSchema"]["properties"]["selectors"]["items"]["properties"]
+    lab_sel_props = by_name["siftlab_lab_test"]["inputSchema"]["properties"]["selectors"]["items"]["properties"]
+    assert "attr" in save_sel_props
+    assert "attr" in lab_sel_props
+    assert "preview_max_bytes" in by_name["siftlab_scrape"]["inputSchema"]["properties"]
+
+
+def test_siftlab_lab_test_posts_to_lab_endpoint_with_attr_and_auto_save_false_default():
+    captured: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((request.method, request.url.path, body))
+        if body.get("auto_save"):
+            return httpx.Response(403, json={"detail": "Missing required scope: profiles:write"})
+        return httpx.Response(
+            200,
+            json={
+                "job_id": body["job_id"],
+                "fields": {"link": {"value": "/item/1", "match_mode": "direct", "similarity": 1.0}},
+                "items": [],
+                "item_count": 0,
+                "item_selector": body.get("item_selector"),
+                "metadata": {"json_ld": [], "open_graph": {}, "canonical_url": None, "truncated": False},
+            },
+        )
+
+    server = _make_server(handler)
+    selectors = [{"name": "link", "selector": "a.p", "type": "css", "attr": "href"}]
+    payload = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_lab_test",
+            {
+                "job_id": "job_99",
+                "selectors": selectors,
+                "item_selector": ".card",
+                "profile_key": "prof_1",
+            },
+        )
+    )
+    assert payload["fields"]["link"]["value"] == "/item/1"
+    assert captured[0] == (
+        "POST",
+        "/api/v1/lab/test",
+        {
+            "job_id": "job_99",
+            "selectors": selectors,
+            "item_selector": ".card",
+            "item_selector_type": "css",
+            "profile_key": "prof_1",
+            "auto_save": False,
+        },
+    )
+
+    err_resp = _call_tool(
+        server,
+        "siftlab_lab_test",
+        {"job_id": "job_99", "selectors": selectors, "auto_save": True},
+    )
+    assert err_resp["result"]["isError"] is True
+    assert err_resp["result"]["status"] == 403
+
+
+def test_siftlab_list_jobs_and_cancel_job():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET" and request.url.path == "/api/v1/jobs":
+            return httpx.Response(200, json=[{"id": "job_1", "status": "completed"}])
+        if request.method == "POST" and request.url.path == "/api/v1/jobs/job_1/cancel":
+            return httpx.Response(200, json={"cancelled": True, "id": "job_1"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    server = _make_server(handler)
+    listed = _tool_payload(_call_tool(server, "siftlab_list_jobs", {"limit": 10, "status": "completed"}))
+    assert listed == [{"id": "job_1", "status": "completed"}]
+    assert requests[0].url.params["limit"] == "10"
+    assert requests[0].url.params["status"] == "completed"
+
+    cancelled = _tool_payload(_call_tool(server, "siftlab_cancel_job", {"job_id": "job_1"}))
+    assert cancelled == {"cancelled": True, "id": "job_1"}
+
+    for bad_args in ({"limit": 0}, {"limit": 201}, {"status": "bogus"}):
+        bad = _call_tool(server, "siftlab_list_jobs", bad_args)
+        assert bad["result"]["isError"] is True
+
+
+def test_siftlab_scrape_respects_preview_max_bytes_and_rejects_out_of_range():
+    artifact_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            return httpx.Response(201, json={"id": "job_p"})
+        if request.method == "GET" and request.url.path == "/api/v1/jobs/job_p":
+            return httpx.Response(
+                200,
+                json={"id": "job_p", "url": "https://example.com", "mode": "auto", "status": "completed"},
+            )
+        if request.method == "GET" and request.url.path == "/api/v1/jobs/job_p/artifacts/markdown":
+            artifact_calls.append(request.url.params["max_bytes"])
+            return httpx.Response(
+                200,
+                text="full markdown preview",
+                headers={"X-SiftLab-Truncated": "false", "X-SiftLab-Total-Bytes": "21"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _, fake_sleep, fake_mono = _make_fake_clock()
+    server = _make_server(handler, sleep=fake_sleep, monotonic=fake_mono)
+
+    large = _tool_payload(
+        _call_tool(server, "siftlab_scrape", {"url": "https://example.com", "preview_max_bytes": 16384})
+    )
+    assert large["markdown_preview"] == "full markdown preview"
+    assert artifact_calls == ["16384"]
+
+    zero = _tool_payload(
+        _call_tool(server, "siftlab_scrape", {"url": "https://example.com", "preview_max_bytes": 0})
+    )
+    assert zero["markdown_preview"] == ""
+    assert artifact_calls == ["16384"]
+
+    too_big = _call_tool(server, "siftlab_scrape", {"url": "https://example.com", "preview_max_bytes": 65536})
+    assert too_big["result"]["isError"] is True
+

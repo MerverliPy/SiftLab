@@ -624,4 +624,70 @@ def test_extract_css_attr_missing_or_blank_marks_field_missing(tmp_path: Path):
     assert updates == {}
 
 
+def test_extract_embedded_metadata_multi_block_jsonld_og_and_canonical():
+    html = """
+    <html><head>
+      <link rel="canonical" href="https://shop.example.com/p/123" />
+      <meta property="og:title" content="Brake Pads Pro" />
+      <meta property="og:price:amount" content="42.50" />
+      <meta name="twitter:card" content="summary_large_image" />
+      <script type="application/ld+json">
+        {"@context": "https://schema.org", "@type": "Organization", "name": "AutoShop"}
+      </script>
+      <script type="application/ld+json; charset=utf-8">
+        {"@context": "https://schema.org", "@type": "Product", "name": "Brake Pads Pro", "offers": {"price": "42.50"}}
+      </script>
+      <script id="__NEXT_DATA__" type="application/json">
+        {"props": {"pageProps": {"secretHydration": "must-ignore"}}}
+      </script>
+    </head><body><h1>Brake Pads Pro</h1></body></html>
+    """
+    meta = parser_module.extract_embedded_metadata(html)
+    assert meta["truncated"] is False
+    assert meta["canonical_url"] == "https://shop.example.com/p/123"
+    assert meta["open_graph"] == {
+        "og:title": "Brake Pads Pro",
+        "og:price:amount": "42.50",
+        "twitter:card": "summary_large_image",
+    }
+    assert len(meta["json_ld"]) == 2
+    assert meta["json_ld"][0]["@type"] == "Organization"
+    assert meta["json_ld"][1]["@type"] == "Product"
+    assert meta["json_ld"][1]["offers"]["price"] == "42.50"
+    assert "secretHydration" not in json.dumps(meta)
+
+
+def test_extract_embedded_metadata_skips_malformed_and_enforces_byte_and_count_caps():
+    huge_payload = '{"@type":"Product","blob":"' + ("x" * (parser_module.MAX_JSONLD_BLOCK_BYTES + 100)) + '"}'
+    html = (
+        "<html><head>"
+        '<script type="application/ld+json">{broken json</script>'
+        f'<script type="application/ld+json">{huge_payload}</script>'
+        '<script type="application/ld+json">{"@type":"Product","name":"Valid Sibling"}</script>'
+        "</head><body></body></html>"
+    )
+    meta = parser_module.extract_embedded_metadata(html)
+    assert meta["truncated"] is True
+    assert meta["json_ld"] == [{"@type": "Product", "name": "Valid Sibling"}]
+
+    many_blocks = "".join(
+        f'<script type="application/ld+json">{{"@type":"Thing","idx":{i}}}</script>'
+        for i in range(parser_module.MAX_JSONLD_BLOCKS + 5)
+    )
+    meta_many = parser_module.extract_embedded_metadata(f"<html><head>{many_blocks}</head></html>")
+    assert meta_many["truncated"] is True
+    assert len(meta_many["json_ld"]) == parser_module.MAX_JSONLD_BLOCKS
+
+    # Total-byte budget cap across multiple valid blocks under per-block cap
+    chunk = "a" * 50_000
+    total_html = "".join(
+        f'<script type="application/ld+json">{{"@type":"Thing","i":{i},"d":"{chunk}"}}</script>'
+        for i in range(8)
+    )
+    meta_total = parser_module.extract_embedded_metadata(f"<html><head>{total_html}</head></html>")
+    assert meta_total["truncated"] is True
+    assert 0 < len(meta_total["json_ld"]) < 8
+
+
+
 

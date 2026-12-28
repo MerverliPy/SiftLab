@@ -19,6 +19,10 @@ from markdownify import markdownify as md_convert
 PROFILE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 ATTR_NAME_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_.:-]{0,63}$")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+MAX_JSONLD_BLOCKS = 20
+MAX_JSONLD_BLOCK_BYTES = 65_536
+MAX_JSONLD_TOTAL_BYTES = 262_144
+MAX_METADATA_META_TAGS = 64
 
 
 class InvalidSelectorError(ValueError):
@@ -418,6 +422,94 @@ def extract_records(
     return records
 
 
+def _extract_embedded_metadata_from_soup(soup: BeautifulSoup) -> dict[str, Any]:
+    """Extract byte-capped JSON-LD blocks, OpenGraph/Twitter meta tags, and canonical URL."""
+    json_ld: list[Any] = []
+    open_graph: dict[str, str] = {}
+    canonical_url: str | None = None
+    truncated = False
+    total_jsonld_bytes = 0
+
+    for script in soup.find_all("script"):
+        raw_type = script.get("type")
+        if not raw_type:
+            continue
+        media_type = str(raw_type).split(";", 1)[0].strip().lower()
+        if media_type != "application/ld+json":
+            continue
+        raw_text = (script.string if script.string is not None else script.get_text()) or ""
+        raw_text = raw_text.strip()
+        if not raw_text:
+            continue
+        block_bytes = len(raw_text.encode("utf-8"))
+        if block_bytes > MAX_JSONLD_BLOCK_BYTES:
+            truncated = True
+            continue
+        if len(json_ld) >= MAX_JSONLD_BLOCKS or (total_jsonld_bytes + block_bytes) > MAX_JSONLD_TOTAL_BYTES:
+            truncated = True
+            continue
+        try:
+            parsed = json.loads(raw_text)
+        except ValueError:
+            continue
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if len(json_ld) >= MAX_JSONLD_BLOCKS:
+                    truncated = True
+                    break
+                if isinstance(entry, dict):
+                    json_ld.append(entry)
+            total_jsonld_bytes += block_bytes
+        elif isinstance(parsed, dict):
+            json_ld.append(parsed)
+            total_jsonld_bytes += block_bytes
+
+    for meta in soup.find_all("meta"):
+        key_raw = meta.get("property") or meta.get("name")
+        content_raw = meta.get("content")
+        if not key_raw or content_raw is None:
+            continue
+        key = str(key_raw).strip().lower()
+        if not (key.startswith("og:") or key.startswith("twitter:")):
+            continue
+        val = str(content_raw).strip()
+        if not val:
+            continue
+        if key not in open_graph and len(open_graph) >= MAX_METADATA_META_TAGS:
+            truncated = True
+            continue
+        open_graph[key] = val
+
+    for link in soup.find_all("link"):
+        rel = link.get("rel")
+        href = link.get("href")
+        if not rel or not href:
+            continue
+        rel_tokens = (
+            [str(tok).strip().lower() for tok in rel]
+            if isinstance(rel, list)
+            else [tok.strip().lower() for tok in str(rel).split()]
+        )
+        if "canonical" in rel_tokens:
+            href_str = str(href).strip()
+            if href_str:
+                canonical_url = href_str
+                break
+
+    return {
+        "json_ld": json_ld,
+        "open_graph": open_graph,
+        "canonical_url": canonical_url,
+        "truncated": truncated,
+    }
+
+
+def extract_embedded_metadata(html: str) -> dict[str, Any]:
+    """Extract byte-capped JSON-LD, OpenGraph/Twitter tags, and canonical URL from HTML."""
+    soup = BeautifulSoup(html, "lxml")
+    return _extract_embedded_metadata_from_soup(soup)
+
+
 def html_to_markdown(html: str) -> str:
     """Convert HTML to clean LLM-ready Markdown, stripping scripts/styles/nav boilerplate."""
     soup = BeautifulSoup(html, "lxml")
@@ -532,6 +624,7 @@ def render_json(
     records: list[dict[str, dict[str, Any]]] | None = None,
     item_selector: str | None = None,
     missing_required_fields: list[str] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "job_id": job_id,
@@ -548,6 +641,12 @@ def render_json(
     }
     if missing_required_fields:
         payload["missing_required_fields"] = missing_required_fields
+    if metadata and (
+        metadata.get("json_ld")
+        or metadata.get("open_graph")
+        or metadata.get("canonical_url")
+    ):
+        payload["metadata"] = metadata
     selector_text, row_records = _resolve_item_records(fields, records, item_selector)
     if selector_text:
         payload["item_selector"] = selector_text

@@ -36,6 +36,7 @@ from app.parser import (
     ATTR_NAME_RE,
     InvalidSelectorError,
     delete_fingerprints,
+    extract_embedded_metadata,
     extract_records_with_updates,
     merge_and_save_fingerprints,
     validate_profile_key,
@@ -513,6 +514,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                     body.profile_key,
                     fp_updates,
                 )
+        metadata = await asyncio.to_thread(extract_embedded_metadata, html)
         items = [{"row_index": idx, "fields": rec} for idx, rec in enumerate(records)]
         return {
             "job_id": body.job_id,
@@ -520,6 +522,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             "items": items,
             "item_count": len(items),
             "item_selector": body.item_selector,
+            "metadata": metadata,
         }
 
     @app.get("/api/v1/profiles", dependencies=[Depends(scope_dep("jobs:read"))])

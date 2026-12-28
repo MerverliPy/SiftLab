@@ -723,3 +723,37 @@ def test_profile_and_lab_api_accept_valid_attr_and_reject_invalid_attr(tmp_path:
     assert bad_lab.status_code == 422
 
 
+def test_lab_test_returns_embedded_metadata(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/meta-lab", mode="http")
+    artifacts.save_text(
+        job["id"],
+        "raw.html",
+        (
+            "<html><head>"
+            '<meta property="og:title" content="Lab Meta Title" />'
+            '<script type="application/ld+json">{"@type":"Product","sku":"SKU-1"}</script>'
+            "</head><body><h1>Heading</h1></body></html>"
+        ),
+    )
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.post(
+        "/api/v1/lab/test",
+        json={
+            "job_id": job["id"],
+            "selectors": [{"name": "title", "selector": "h1", "type": "css"}],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["fields"]["title"]["value"] == "Heading"
+    assert body["metadata"]["open_graph"] == {"og:title": "Lab Meta Title"}
+    assert body["metadata"]["json_ld"] == [{"@type": "Product", "sku": "SKU-1"}]
+
+
+

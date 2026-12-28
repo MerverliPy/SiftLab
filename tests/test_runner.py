@@ -1139,6 +1139,43 @@ async def test_auto_mode_escalates_when_required_attr_is_missing_in_tier1(
     assert fields["link"]["value"] == "/checkout/42"
 
 
+async def test_runner_emits_embedded_metadata_in_result_json(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+
+    rich_html = (
+        "<html><head>"
+        '<link rel="canonical" href="https://example.com/widget" />'
+        '<meta property="og:title" content="Widget 3000" />'
+        '<script type="application/ld+json">{"@type":"Product","name":"Widget 3000"}</script>'
+        "</head><body><h1>Widget 3000</h1><p>Plenty of body text for tier 1 HTTP.</p></body></html>"
+    )
+    plain_html = "<html><body><h1>Plain Page</h1><p>Plenty of body text with no metadata.</p></body></html>"
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        html = rich_html if url.endswith("/rich") else plain_html
+        return {"ok": True, "status_code": 200, "final_url": url, "html": html, "duration_ms": 8}
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+
+    rich_job = store.create_job("https://example.com/rich", mode="http")
+    plain_job = store.create_job("https://example.com/plain", mode="http")
+    await runner._execute_job(rich_job)
+    await runner._execute_job(plain_job)
+
+    rich_json = json.loads(artifacts.read_text(rich_job["id"], "result.json") or "{}")
+    assert rich_json["metadata"]["canonical_url"] == "https://example.com/widget"
+    assert rich_json["metadata"]["open_graph"] == {"og:title": "Widget 3000"}
+    assert rich_json["metadata"]["json_ld"] == [{"@type": "Product", "name": "Widget 3000"}]
+
+    plain_json = json.loads(artifacts.read_text(plain_job["id"], "result.json") or "{}")
+    assert "metadata" not in plain_json
+
+
+
 
 
 

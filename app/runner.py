@@ -16,6 +16,7 @@ from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
 from app.parser import (
+    extract_embedded_metadata,
     extract_records,
     extract_records_with_updates,
     find_missing_required_fields,
@@ -92,6 +93,7 @@ def _parse_and_export_sync(
     )
     fields = records[0] if records else {}
     missing_required = find_missing_required_fields(records, selectors) if selectors else []
+    metadata = extract_embedded_metadata(html)
     markdown = html_to_markdown(html)
     json_text = render_json(
         job_id=job_id,
@@ -106,6 +108,7 @@ def _parse_and_export_sync(
         records=records,
         item_selector=item_selector,
         missing_required_fields=missing_required,
+        metadata=metadata,
     )
     csv_text = render_csv(
         job_id=job_id,

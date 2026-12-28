@@ -19,5 +19,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
+      - name: Run ruff
+        run: ruff check .
+      - name: Run mypy
+        run: mypy app browser_worker mcp_server scripts
       - name: Run pytest suite
         run: pytest -v

@@ -11,7 +11,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
@@ -666,7 +666,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 asyncio.to_thread(store.get_extraction_records, job_id),
             )
         )
-        raw_html = raw_slice[0].decode("utf-8", errors="replace") if raw_slice else ""
+        raw_html_slice = cast(tuple[bytes, int, bool] | None, raw_slice)
+        raw_html = raw_html_slice[0].decode("utf-8", errors="replace") if raw_html_slice else ""
         return templates.TemplateResponse(
             request,
             "job_detail.html",

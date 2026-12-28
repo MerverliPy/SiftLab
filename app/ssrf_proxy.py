@@ -68,7 +68,12 @@ def is_ip_blocked(ip_str: str, allow_private: bool = False) -> bool:
 
 def _default_resolver(host: str, port: int) -> list[str]:
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return list({info[4][0] for info in infos})
+    addresses: set[str] = set()
+    for info in infos:
+        addr = info[4][0]
+        if isinstance(addr, str):
+            addresses.add(addr)
+    return list(addresses)
 
 
 def validate_and_pin_host(

@@ -26,7 +26,7 @@ class InvalidSelectorError(ValueError):
 
 def _fingerprint_element(el: Any) -> dict[str, Any]:
     parent = el.parent if el.parent and getattr(el.parent, "name", None) else None
-    attrs = {}
+    attrs: dict[str, Any] = {}
     for k, v in (getattr(el, "attrs", {}) or {}).items():
         if k == "class":
             attrs[k] = sorted(v) if isinstance(v, list) else [str(v)]
@@ -168,8 +168,8 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[A
                 "parent_classes": sorted(parent_cls),
             }
         wrapper = BeautifulSoup(lxml_html.tostring(first, encoding="unicode"), "html.parser")
-        el = wrapper.find(True)
-        return el, el is not None, parent_meta
+        found = wrapper.find(True)
+        return found, found is not None, parent_meta
     return None, False, None
 
 
@@ -444,7 +444,7 @@ def render_json(
     item_selector: str | None = None,
     missing_required_fields: list[str] | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "job_id": job_id,
         "url": url,
         "final_url": final_url,

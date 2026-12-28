@@ -16,7 +16,6 @@ from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
 from app.parser import (
-    InvalidSelectorError,
     extract_records,
     find_missing_required_fields,
     html_to_markdown,

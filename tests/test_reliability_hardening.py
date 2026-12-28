@@ -13,12 +13,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 from fastapi.testclient import TestClient
 
 import app.runner as runner_module
 from app.artifacts import FileArtifactStore
-from app.browser_client import BrowserWorkerBusyError
 from app.config import Settings
 from app.escalation import classify_fetch_outcome
 from app.main import create_app

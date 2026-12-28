@@ -525,7 +525,7 @@ class SiftLabMcpServer:
         profile_id = arguments.get("profile_id")
         if profile_id is not None and not isinstance(profile_id, str):
             raise ToolError("Invalid profile_id; must be a string")
-        body = {"name": name, "selectors": selectors}
+        body: dict[str, Any] = {"name": name, "selectors": selectors}
         if profile_id is None:
             body["item_selector"] = arguments.get("item_selector")
             body["item_selector_type"] = (

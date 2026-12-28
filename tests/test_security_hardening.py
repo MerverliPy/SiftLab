@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import io
-import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,7 +18,7 @@ from app.main import (
     create_app,
 )
 from app.parser import extract_fields, extract_records, render_csv
-from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, validate_and_pin_host
+from app.ssrf_proxy import SSRFBlockedError, validate_and_pin_host
 from app.store import SqliteJobStore
 from browser_worker.server import create_worker_app
 

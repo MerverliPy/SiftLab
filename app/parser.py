@@ -129,6 +129,44 @@ def _load_fingerprint_state(
     return fp_path, (_load_fingerprints(fp_path) if fp_path else {})
 
 
+def merge_and_save_fingerprints(
+    adaptive_dir: Path,
+    profile_key: str,
+    updates: dict[str, dict[str, Any]],
+) -> Path | None:
+    """Merge field fingerprint updates into the profile's JSON file atomically."""
+    if not updates:
+        return None
+    fp_path = _resolve_fingerprint_path(adaptive_dir, profile_key)
+    current = _load_fingerprints(fp_path)
+    current.update(updates)
+    _save_fingerprints(fp_path, current)
+    return fp_path
+
+
+def delete_fingerprints(adaptive_dir: Path, profile_key: str) -> bool:
+    """Remove a profile's adaptive fingerprint JSON file if it exists."""
+    fp_path = _resolve_fingerprint_path(adaptive_dir, profile_key)
+    if not fp_path.is_file():
+        return False
+    fp_path.unlink()
+    return True
+
+
+def reap_orphan_fingerprints(adaptive_dir: Path, valid_profile_ids: set[str]) -> int:
+    """Delete orphaned prof_*.json fingerprint files whose profile no longer exists."""
+    if not adaptive_dir.is_dir():
+        return 0
+    deleted = 0
+    for fp_path in list(adaptive_dir.glob("prof_*.json")):
+        if not fp_path.is_file():
+            continue
+        if fp_path.stem not in valid_profile_ids:
+            fp_path.unlink(missing_ok=True)
+            deleted += 1
+    return deleted
+
+
 def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[Any | None, bool, dict[str, Any] | None]:
     """Return (matched_element, can_fingerprint, parent_meta_override)."""
     sel_type = (sel_type or "css").lower()
@@ -178,9 +216,9 @@ def _extract_from_root(
     selectors: list[dict[str, Any]],
     fingerprints: dict[str, dict[str, Any]],
     allow_save: bool,
-) -> tuple[dict[str, dict[str, Any]], bool]:
-    """Extract named fields relative to root and optionally update fingerprints."""
-    fp_changed = False
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Extract named fields relative to root and return updated fingerprint deltas."""
+    fp_updates: dict[str, dict[str, Any]] = {}
     results: dict[str, dict[str, Any]] = {}
 
     for spec in selectors:
@@ -202,7 +240,7 @@ def _extract_from_root(
                 if parent_meta:
                     fp.update(parent_meta)
                 fingerprints[name] = fp
-                fp_changed = True
+                fp_updates[name] = fp
             continue
 
         # Attempt adaptive relocation from saved fingerprint within this root
@@ -229,7 +267,7 @@ def _extract_from_root(
             "similarity": 0.0,
         }
 
-    return results, fp_changed
+    return results, fp_updates
 
 
 def extract_fields(
@@ -240,14 +278,17 @@ def extract_fields(
     auto_save: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Extract single-record named fields with direct or adaptive relocation tracking."""
-    soup = BeautifulSoup(html, "lxml")
-    fp_path, fingerprints = _load_fingerprint_state(adaptive_dir, profile_key)
-    results, fp_changed = _extract_from_root(
-        soup, selectors, fingerprints, allow_save=bool(auto_save and fp_path is not None)
+    records, fp_updates = extract_records_with_updates(
+        html=html,
+        selectors=selectors,
+        item_selector=None,
+        profile_key=profile_key,
+        adaptive_dir=adaptive_dir,
+        auto_save=auto_save,
     )
-    if fp_changed and fp_path is not None:
-        _save_fingerprints(fp_path, fingerprints)
-    return results
+    if auto_save and fp_updates and adaptive_dir is not None:
+        merge_and_save_fingerprints(adaptive_dir, profile_key, fp_updates)
+    return records[0] if records else {}
 
 
 def _select_item_containers(
@@ -283,6 +324,43 @@ def _select_item_containers(
         raise InvalidSelectorError(f"Invalid item CSS selector {item_selector!r}: {exc}") from exc
 
 
+def extract_records_with_updates(
+    html: str,
+    selectors: list[dict[str, Any]],
+    item_selector: str | None = None,
+    item_selector_type: str = "css",
+    max_items: int = 500,
+    profile_key: str = "default",
+    adaptive_dir: Path | None = None,
+    auto_save: bool = True,
+) -> tuple[list[dict[str, dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Extract records without writing to disk, returning (records, fingerprint_updates)."""
+    soup = BeautifulSoup(html, "lxml")
+    fp_path, fingerprints = _load_fingerprint_state(adaptive_dir, profile_key)
+    selector_text = (item_selector or "").strip()
+    if not selector_text:
+        fields, fp_updates = _extract_from_root(
+            soup, selectors, fingerprints, allow_save=bool(auto_save and fp_path is not None)
+        )
+        return [fields], fp_updates
+
+    containers = _select_item_containers(
+        html, soup, selector_text, item_selector_type, max_items
+    )
+    records: list[dict[str, dict[str, Any]]] = []
+    fp_updates_all: dict[str, dict[str, Any]] = {}
+    for row_index, container in enumerate(containers):
+        # Only row 0 direct matches may update/save adaptive fingerprints.
+        allow_save = bool(auto_save and fp_path is not None and row_index == 0)
+        fields, updates = _extract_from_root(
+            container, selectors, fingerprints, allow_save=allow_save
+        )
+        records.append(fields)
+        if updates:
+            fp_updates_all.update(updates)
+    return records, fp_updates_all
+
+
 def extract_records(
     html: str,
     selectors: list[dict[str, Any]],
@@ -294,38 +372,18 @@ def extract_records(
     auto_save: bool = True,
 ) -> list[dict[str, dict[str, Any]]]:
     """Extract one record per matched item container, or a single record if no item_selector."""
-    selector_text = (item_selector or "").strip()
-    if not selector_text:
-        return [
-            extract_fields(
-                html=html,
-                selectors=selectors,
-                profile_key=profile_key,
-                adaptive_dir=adaptive_dir,
-                auto_save=auto_save,
-            )
-        ]
-
-    soup = BeautifulSoup(html, "lxml")
-    fp_path, fingerprints = _load_fingerprint_state(adaptive_dir, profile_key)
-    fp_changed = False
-
-    containers = _select_item_containers(
-        html, soup, selector_text, item_selector_type, max_items
+    records, fp_updates = extract_records_with_updates(
+        html=html,
+        selectors=selectors,
+        item_selector=item_selector,
+        item_selector_type=item_selector_type,
+        max_items=max_items,
+        profile_key=profile_key,
+        adaptive_dir=adaptive_dir,
+        auto_save=auto_save,
     )
-    records: list[dict[str, dict[str, Any]]] = []
-    for row_index, container in enumerate(containers):
-        # Only row 0 direct matches may update/save adaptive fingerprints.
-        allow_save = bool(auto_save and fp_path is not None and row_index == 0)
-        fields, changed = _extract_from_root(
-            container, selectors, fingerprints, allow_save=allow_save
-        )
-        records.append(fields)
-        if changed:
-            fp_changed = True
-
-    if fp_changed and fp_path is not None:
-        _save_fingerprints(fp_path, fingerprints)
+    if auto_save and fp_updates and adaptive_dir is not None:
+        merge_and_save_fingerprints(adaptive_dir, profile_key, fp_updates)
     return records
 
 

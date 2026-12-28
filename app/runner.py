@@ -17,8 +17,11 @@ from app.escalation import classify_fetch_outcome
 from app.interfaces import BrowserClient
 from app.parser import (
     extract_records,
+    extract_records_with_updates,
     find_missing_required_fields,
     html_to_markdown,
+    merge_and_save_fingerprints,
+    reap_orphan_fingerprints,
     render_csv,
     render_json,
 )
@@ -73,8 +76,8 @@ def _parse_and_export_sync(
     """CPU-bound parsing/matching/Markdown work executed in ProcessPoolExecutor."""
     from pathlib import Path
 
-    records = (
-        extract_records(
+    records, fingerprint_updates = (
+        extract_records_with_updates(
             html=html,
             selectors=selectors,
             item_selector=item_selector,
@@ -85,7 +88,7 @@ def _parse_and_export_sync(
             auto_save=(status == "completed"),
         )
         if selectors
-        else []
+        else ([], {})
     )
     fields = records[0] if records else {}
     missing_required = find_missing_required_fields(records, selectors) if selectors else []
@@ -115,6 +118,7 @@ def _parse_and_export_sync(
     return {
         "fields": fields,
         "records": records,
+        "fingerprint_updates": fingerprint_updates,
         "markdown": markdown,
         "json_text": json_text,
         "csv_text": csv_text,
@@ -205,12 +209,14 @@ class JobRunner:
         artifacts: FileArtifactStore,
         browser_client: BrowserClient,
         proxy_url: str | None = None,
+        adaptive_write_lock: asyncio.Lock | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.artifacts = artifacts
         self.browser_client = browser_client
         self.proxy_url = proxy_url
+        self._adaptive_write_lock = adaptive_write_lock or asyncio.Lock()
         self.worker_id = f"app-{uuid.uuid4().hex[:8]}"
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -257,6 +263,14 @@ class JobRunner:
                         self.store.sweep_expired_jobs,
                         self.settings.job_retention_days,
                     )
+                    profiles = await asyncio.to_thread(self.store.list_profiles)
+                    valid_profile_ids = {p["id"] for p in profiles}
+                    async with self._adaptive_write_lock:
+                        await asyncio.to_thread(
+                            reap_orphan_fingerprints,
+                            self.settings.adaptive_dir,
+                            valid_profile_ids,
+                        )
                     self._last_sweep = now
 
                 for done_task in [t for t in self._active_tasks if t.done()]:
@@ -634,6 +648,14 @@ class JobRunner:
                     worker_id=owner,
                 )
                 return
+            if final_state == "completed" and parsed.get("fingerprint_updates"):
+                async with self._adaptive_write_lock:
+                    await asyncio.to_thread(
+                        merge_and_save_fingerprints,
+                        self.settings.adaptive_dir,
+                        profile_key,
+                        parsed["fingerprint_updates"],
+                    )
             await asyncio.to_thread(self.artifacts.save_text, job_id, "content.md", parsed["markdown"])
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.json", parsed["json_text"])
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.csv", parsed["csv_text"])

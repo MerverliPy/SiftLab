@@ -427,3 +427,63 @@ def test_render_csv_neutralizes_spreadsheet_formulas():
     assert rows[0]["neg"] == "'-2+3"
     assert rows[0]["mention"] == "'@SUM(A1:A2)"
     assert rows[0]["price"] == "$129.00"
+
+
+def test_lab_test_auto_save_requires_profiles_write_scope(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/lab-scope", mode="http")
+    artifacts.save_text(job["id"], "raw.html", "<html><body><h1>Scope Check</h1></body></html>")
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    lab_page = client.get(f"/lab?job_id={job['id']}")
+    assert lab_page.status_code == 200
+    assert "auto_save: false" in lab_page.text
+    assert "auto_save: true" not in lab_page.text
+
+    jobs_only_key = client.post(
+        "/api/v1/keys",
+        data={"name": "jobs-only", "scopes": ["jobs:read", "jobs:write"]},
+    ).json()["raw_key"]
+    full_key = client.post(
+        "/api/v1/keys",
+        data={"name": "full-key", "scopes": ["jobs:read", "jobs:write", "profiles:write"]},
+    ).json()["raw_key"]
+    client.cookies.clear()
+
+    payload = {
+        "job_id": job["id"],
+        "selectors": [{"name": "title", "selector": "h1", "type": "css", "adaptive": True}],
+        "profile_key": "prof_target",
+        "auto_save": False,
+    }
+    ok_read = client.post(
+        "/api/v1/lab/test",
+        json=payload,
+        headers={"Authorization": f"Bearer {jobs_only_key}"},
+    )
+    assert ok_read.status_code == 200
+    assert not (cfg.adaptive_dir / "prof_target.json").exists()
+
+    payload["auto_save"] = True
+    denied = client.post(
+        "/api/v1/lab/test",
+        json=payload,
+        headers={"Authorization": f"Bearer {jobs_only_key}"},
+    )
+    assert denied.status_code == 403
+    assert denied.json()["detail"] == "Missing required scope: profiles:write"
+    assert not (cfg.adaptive_dir / "prof_target.json").exists()
+
+    allowed = client.post(
+        "/api/v1/lab/test",
+        json=payload,
+        headers={"Authorization": f"Bearer {full_key}"},
+    )
+    assert allowed.status_code == 200
+    assert (cfg.adaptive_dir / "prof_target.json").is_file()
+

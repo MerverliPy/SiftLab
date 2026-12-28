@@ -1013,4 +1013,63 @@ async def test_runner_does_not_auto_save_fingerprints_on_blocked_or_failed_html(
     assert json.loads(fp_path.read_text(encoding="utf-8")) == original_fp
 
 
+async def test_runner_persists_fingerprint_updates_serially_in_main_process(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path, poll_interval_s=0.01, process_pool_workers=2)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="serial-fp",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {"name": "title", "selector": "h1.title", "type": "css", "adaptive": True},
+            {"name": "price", "selector": "span.price", "type": "css", "adaptive": True},
+        ],
+    )
+    orphan_fp = settings.adaptive_dir / "prof_orphan123.json"
+    orphan_fp.write_text("{}", encoding="utf-8")
+
+    job_a = store.create_job("https://example.com/a", mode="http", profile_id=profile["id"])
+    job_b = store.create_job("https://example.com/b", mode="http", profile_id=profile["id"])
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        if url.endswith("/a"):
+            html = "<html><body><h1 class='title'>Only Title</h1><p>Body text to avoid JS shell check.</p></body></html>"
+        else:
+            html = "<html><body><span class='price'>$19.99</span><p>Body text to avoid JS shell check.</p></body></html>"
+        return {"ok": True, "status_code": 200, "final_url": url, "html": html, "duration_ms": 5}
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    shared_lock = asyncio.Lock()
+    runner = JobRunner(
+        settings,
+        store,
+        artifacts,
+        _FakeBrowserClient(),
+        proxy_url=None,
+        adaptive_write_lock=shared_lock,
+    )
+    await runner.start()
+    try:
+        for _ in range(300):
+            ja = store.get_job(job_a["id"])
+            jb = store.get_job(job_b["id"])
+            if ja and jb and ja["status"] == "completed" and jb["status"] == "completed":
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.stop()
+
+    assert not orphan_fp.exists()
+    fp_path = settings.adaptive_dir / f"{profile['id']}.json"
+    assert fp_path.is_file()
+    saved = json.loads(fp_path.read_text(encoding="utf-8"))
+    assert saved["title"]["text"] == "Only Title"
+    assert saved["price"]["text"] == "$19.99"
+
+
+
 

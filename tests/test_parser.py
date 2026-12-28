@@ -467,3 +467,66 @@ def test_xpath_element_preserves_fingerprint_metadata_and_text_skips_save(tmp_pa
 def test_parser_does_not_keep_dead_scrapling_adaptor_import():
     assert not hasattr(parser_module, "_ScraplingAdaptor")
 
+
+def test_extract_records_with_updates_does_not_write_disk_and_merge_preserves_siblings(
+    tmp_path: Path,
+):
+    adaptive_dir = tmp_path / "adaptive"
+    html_a = '<html><body><h1 class="a">Alpha</h1></body></html>'
+    html_b = '<html><body><span class="b">$9.99</span></body></html>'
+    sel_a = [{"name": "title", "selector": "h1.a", "type": "css", "adaptive": True}]
+    sel_b = [{"name": "price", "selector": "span.b", "type": "css", "adaptive": True}]
+
+    records_a, updates_a = parser_module.extract_records_with_updates(
+        html=html_a,
+        selectors=sel_a,
+        profile_key="prof_merge1",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert records_a[0]["title"]["value"] == "Alpha"
+    assert "title" in updates_a
+    assert not (adaptive_dir / "prof_merge1.json").exists()
+
+    records_b, updates_b = parser_module.extract_records_with_updates(
+        html=html_b,
+        selectors=sel_b,
+        profile_key="prof_merge1",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert records_b[0]["price"]["value"] == "$9.99"
+    assert "price" in updates_b
+
+    parser_module.merge_and_save_fingerprints(adaptive_dir, "prof_merge1", updates_a)
+    parser_module.merge_and_save_fingerprints(adaptive_dir, "prof_merge1", updates_b)
+
+    saved = json.loads((adaptive_dir / "prof_merge1.json").read_text(encoding="utf-8"))
+    assert set(saved.keys()) == {"title", "price"}
+    assert saved["title"]["text"] == "Alpha"
+    assert saved["price"]["text"] == "$9.99"
+
+
+def test_delete_and_reap_orphan_fingerprints(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    adaptive_dir.mkdir(parents=True, exist_ok=True)
+    live_fp = adaptive_dir / "prof_live.json"
+    stale_fp = adaptive_dir / "prof_stale.json"
+    preview_fp = adaptive_dir / "lab_preview.json"
+    for path in (live_fp, stale_fp, preview_fp):
+        path.write_text("{}", encoding="utf-8")
+
+    assert parser_module.delete_fingerprints(adaptive_dir, "prof_stale") is True
+    assert not stale_fp.exists()
+    assert parser_module.delete_fingerprints(adaptive_dir, "prof_stale") is False
+
+    orphan_fp = adaptive_dir / "prof_orphan.json"
+    orphan_fp.write_text("{}", encoding="utf-8")
+
+    reaped = parser_module.reap_orphan_fingerprints(adaptive_dir, {"prof_live"})
+    assert reaped == 1
+    assert not orphan_fp.exists()
+    assert live_fp.exists()
+    assert preview_fp.exists()
+
+

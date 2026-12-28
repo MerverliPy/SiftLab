@@ -631,3 +631,26 @@ def test_api_key_touch_is_debounced_and_offloaded(tmp_path: Path, monkeypatch):
     assert len(lookup_calls) == 5
     assert touch_calls == [key["id"]]
     assert len(list_calls) == 5
+
+
+def test_delete_profile_removes_adaptive_fingerprint_file(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    created = client.post(
+        "/api/v1/profiles",
+        json={"name": "ephemeral-prof", "selectors": [{"name": "title", "selector": "h1"}]},
+    )
+    assert created.status_code == 201
+    profile_id = created.json()["id"]
+
+    fp_path = cfg.adaptive_dir / f"{profile_id}.json"
+    fp_path.write_text(json.dumps({"title": {"tag": "h1"}}), encoding="utf-8")
+    assert fp_path.is_file()
+
+    deleted = client.delete(f"/api/v1/profiles/{profile_id}")
+    assert deleted.status_code == 200
+    assert not fp_path.exists()
+

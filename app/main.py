@@ -32,7 +32,13 @@ from app.auth import (
 )
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
-from app.parser import InvalidSelectorError, extract_records, validate_profile_key
+from app.parser import (
+    InvalidSelectorError,
+    delete_fingerprints,
+    extract_records_with_updates,
+    merge_and_save_fingerprints,
+    validate_profile_key,
+)
 from app.runner import JobRunner
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
 from app.store import SqliteJobStore
@@ -122,12 +128,14 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         allowed_ports=cfg.ssrf_allowed_ports,
         proxy_token=cfg.ssrf_proxy_token,
     )
+    adaptive_write_lock = asyncio.Lock()
     runner = JobRunner(
         settings=cfg,
         store=store,
         artifacts=artifacts,
         browser_client=browser_client,
         proxy_url=None,
+        adaptive_write_lock=adaptive_write_lock,
     )
 
     @asynccontextmanager
@@ -449,8 +457,20 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             resp.headers["Content-Security-Policy"] = "sandbox"
         return resp
 
-    @app.post("/api/v1/lab/test", dependencies=[Depends(scope_dep("jobs:write"))])
-    async def api_lab_test(body: LabTestRequest) -> dict[str, Any]:
+    @app.post("/api/v1/lab/test")
+    async def api_lab_test(
+        body: LabTestRequest,
+        auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
+    ) -> dict[str, Any]:
+        if (
+            body.auto_save
+            and auth["role"] == "api_key"
+            and not has_scope(auth["scopes"], "profiles:write")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Missing required scope: profiles:write",
+            )
         try:
             html = await asyncio.to_thread(artifacts.read_text, body.job_id, "raw.html")
         except ValueError:
@@ -458,8 +478,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if html is None:
             raise HTTPException(status_code=404, detail="Snapshot raw.html not found for job")
         try:
-            records = await asyncio.to_thread(
-                extract_records,
+            records, fp_updates = await asyncio.to_thread(
+                extract_records_with_updates,
                 html=html,
                 selectors=[s.model_dump() for s in body.selectors],
                 item_selector=body.item_selector,
@@ -471,6 +491,14 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             )
         except InvalidSelectorError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if body.auto_save and fp_updates:
+            async with adaptive_write_lock:
+                await asyncio.to_thread(
+                    merge_and_save_fingerprints,
+                    cfg.adaptive_dir,
+                    body.profile_key,
+                    fp_updates,
+                )
         items = [{"row_index": idx, "fields": rec} for idx, rec in enumerate(records)]
         return {
             "job_id": body.job_id,
@@ -556,6 +584,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def api_delete_profile(profile_id: str) -> dict[str, Any]:
         if not await asyncio.to_thread(store.delete_profile, profile_id):
             raise HTTPException(status_code=404, detail="Profile not found")
+        async with adaptive_write_lock:
+            await asyncio.to_thread(delete_fingerprints, cfg.adaptive_dir, profile_id)
         return {"deleted": True, "id": profile_id}
 
     # --- Admin-only API Keys ---

@@ -437,6 +437,7 @@ def test_interfaces_match_concrete_methods():
                 "finish_job",
                 "requeue_job",
                 "sweep_expired_jobs",
+                "list_profiles",
             },
         ),
         (BrowserClient, HttpBrowserClient, {"health", "fetch", "cancel"}),

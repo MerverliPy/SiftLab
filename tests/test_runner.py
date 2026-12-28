@@ -963,3 +963,54 @@ async def test_auto_mode_escalates_when_required_selector_value_is_whitespace_on
     assert attempts[0]["escalation_reason"] == "required_selector_missing"
 
 
+async def test_runner_does_not_auto_save_fingerprints_on_blocked_or_failed_html(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="blocked-guard",
+        description="",
+        target_url_pattern="",
+        selectors=[{"name": "title", "selector": "h1.title", "type": "css", "adaptive": True}],
+    )
+    fp_path = settings.adaptive_dir / f"{profile['id']}.json"
+    original_fp = {
+        "title": {
+            "tag": "h1",
+            "text": "Real Product Title",
+            "attrs": {"class": ["title"]},
+            "parent_tag": "body",
+            "parent_classes": [],
+        }
+    }
+    fp_path.write_text(json.dumps(original_fp), encoding="utf-8")
+
+    challenge_html = (
+        "<html><head><title>Just a moment...</title></head>"
+        "<body><h1 class='title'>Checking your browser</h1></body></html>"
+    )
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 403,
+            "final_url": url,
+            "html": challenge_html,
+            "duration_ms": 12,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    job = store.create_job("https://example.com/waf", mode="http", profile_id=profile["id"])
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "blocked"
+    assert json.loads(fp_path.read_text(encoding="utf-8")) == original_fp
+
+
+

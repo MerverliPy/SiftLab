@@ -432,3 +432,73 @@ async def test_runner_retention_sweep_also_sweeps_expired_jobs(tmp_path: Path, m
     assert all(tid != loop_thread for tid in store_threads)
     assert artifact_retention[0] == settings.artifact_retention_days
     assert store_retention[0] == 17
+
+
+async def test_runner_offloads_sqlite_store_calls_off_event_loop(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path, poll_interval_s=0.01)
+    real_store = SqliteJobStore(settings.db_path)
+    real_store.initialize()
+    profile = real_store.create_profile(
+        name="offload-prof",
+        description="",
+        target_url_pattern="",
+        selectors=[{"name": "title", "selector": "h1", "type": "css", "adaptive": True}],
+    )
+    job = real_store.create_job("https://example.com/offload", mode="http", profile_id=profile["id"])
+
+    recorded: dict[str, list[int]] = {}
+    tracked = (
+        "reclaim_expired_leases",
+        "claim_next_job",
+        "get_profile",
+        "get_job",
+        "record_attempt",
+        "save_extraction_records",
+        "finish_job",
+    )
+
+    class _TrackingStore:
+        def __getattr__(self, name: str) -> Any:
+            attr = getattr(real_store, name)
+            if name not in tracked:
+                return attr
+
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                recorded.setdefault(name, []).append(threading.get_ident())
+                return attr(*args, **kwargs)
+
+            return _wrapped
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "status_code": 200,
+            "final_url": url,
+            "html": "<html><body><h1>Offloaded Title</h1><p>Full page body text for tier 1.</p></body></html>",
+            "duration_ms": 5,
+        }
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    loop_thread = threading.get_ident()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    runner = JobRunner(settings, _TrackingStore(), artifacts, _FakeBrowserClient(), proxy_url=None)  # type: ignore[arg-type]
+
+    await runner.start()
+    try:
+        for _ in range(200):
+            cur = real_store.get_job(job["id"])
+            if cur and cur["status"] == "completed":
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await runner.stop()
+
+    finished = real_store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    for method in tracked:
+        assert method in recorded and recorded[method], f"{method} was not invoked"
+        assert all(tid != loop_thread for tid in recorded[method]), (
+            f"{method} ran synchronously on the asyncio event loop thread"
+        )
+

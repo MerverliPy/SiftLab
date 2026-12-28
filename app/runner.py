@@ -82,7 +82,7 @@ def _parse_and_export_sync(
             max_items=max_items,
             profile_key=profile_key,
             adaptive_dir=Path(adaptive_dir_str),
-            auto_save=True,
+            auto_save=(status == "completed"),
         )
         if selectors
         else []
@@ -222,7 +222,7 @@ class JobRunner:
         self._lease_renew_interval_s = max(5.0, settings.lease_duration_s / 3.0)
 
     async def start(self) -> None:
-        self.store.reclaim_expired_leases()
+        await asyncio.to_thread(self.store.reclaim_expired_leases)
         self._pool = ProcessPoolExecutor(max_workers=self.settings.process_pool_workers)
         self._stop_event.clear()
         self._task = asyncio.create_task(self._loop())
@@ -246,7 +246,7 @@ class JobRunner:
     async def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.store.reclaim_expired_leases()
+                await asyncio.to_thread(self.store.reclaim_expired_leases)
                 now = time.monotonic()
                 if self._last_sweep is None or (now - self._last_sweep) > 86400:
                     await asyncio.to_thread(
@@ -269,8 +269,10 @@ class JobRunner:
                     await asyncio.sleep(self.settings.poll_interval_s)
                     continue
 
-                job = self.store.claim_next_job(
-                    self.worker_id, lease_seconds=self.settings.lease_duration_s
+                job = await asyncio.to_thread(
+                    self.store.claim_next_job,
+                    self.worker_id,
+                    lease_seconds=self.settings.lease_duration_s,
                 )
                 if job is not None:
                     task = asyncio.create_task(self._execute_job(job))
@@ -283,8 +285,8 @@ class JobRunner:
             except Exception:
                 await asyncio.sleep(self.settings.poll_interval_s)
 
-    def _is_cancelled(self, job_id: str) -> bool:
-        job = self.store.get_job(job_id)
+    async def _is_cancelled(self, job_id: str) -> bool:
+        job = await asyncio.to_thread(self.store.get_job, job_id)
         return bool(job and job.get("cancel_requested"))
 
     async def _lease_heartbeat(self, job_id: str, owner: str) -> None:
@@ -311,7 +313,8 @@ class JobRunner:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.store.finish_job(
+            await asyncio.to_thread(
+                self.store.finish_job,
                 job_id,
                 status="failed",
                 error_summary=f"Execution error: {exc}",
@@ -327,7 +330,11 @@ class JobRunner:
         url = job["url"]
         mode = job["mode"]
         wait_for = job.get("wait_for_selector")
-        profile = self.store.get_profile(job["profile_id"]) if job.get("profile_id") else None
+        profile = (
+            await asyncio.to_thread(self.store.get_profile, job["profile_id"])
+            if job.get("profile_id")
+            else None
+        )
         selectors = profile["selectors"] if profile else []
         profile_key = profile["id"] if profile else f"job_{job_id}"
         item_selector = profile.get("item_selector") if profile else None
@@ -348,9 +355,10 @@ class JobRunner:
         attempt_num = 0
         idx = 0
         while idx < len(tiers):
-            if self._is_cancelled(job_id):
+            if await self._is_cancelled(job_id):
                 await self.browser_client.cancel(job_id)
-                self.store.finish_job(
+                await asyncio.to_thread(
+                    self.store.finish_job,
                     job_id,
                     status="cancelled",
                     error_summary=CANCELLED_BY_USER_ERROR,
@@ -392,7 +400,8 @@ class JobRunner:
                             max_response_bytes=self.settings.max_browser_response_bytes,
                         )
             except SSRFBlockedError as exc:
-                self.store.record_attempt(
+                await asyncio.to_thread(
+                    self.store.record_attempt,
                     job_id,
                     {
                         "attempt_num": attempt_num,
@@ -404,7 +413,8 @@ class JobRunner:
                         "outcome": "blocked",
                     },
                 )
-                self.store.finish_job(
+                await asyncio.to_thread(
+                    self.store.finish_job,
                     job_id,
                     status="blocked",
                     tier_used=tier,
@@ -414,7 +424,8 @@ class JobRunner:
                 )
                 return
             except BrowserWorkerBusyError as exc:
-                self.store.requeue_job(
+                await asyncio.to_thread(
+                    self.store.requeue_job,
                     job_id,
                     delay_seconds=exc.retry_after_s,
                     error_summary=str(exc),
@@ -424,7 +435,8 @@ class JobRunner:
                 return
             except BrowserWorkerUnavailableError as exc:
                 error_summary = f"browser-worker unavailable: {exc}"
-                self.store.record_attempt(
+                await asyncio.to_thread(
+                    self.store.record_attempt,
                     job_id,
                     {
                         "attempt_num": attempt_num,
@@ -439,9 +451,10 @@ class JobRunner:
                 final_state = "failed"
                 break
 
-            if self._is_cancelled(job_id):
+            if await self._is_cancelled(job_id):
                 await self.browser_client.cancel(job_id)
-                self.store.finish_job(
+                await asyncio.to_thread(
+                    self.store.finish_job,
                     job_id,
                     status="cancelled",
                     tier_used=final_tier,
@@ -470,7 +483,7 @@ class JobRunner:
                     "outcome": "failed",
                 }
                 trace.append(entry)
-                self.store.record_attempt(job_id, entry)
+                await asyncio.to_thread(self.store.record_attempt, job_id, entry)
                 error_summary = res.get("error") or "fetch_error"
                 if (
                     mode == "auto"
@@ -513,7 +526,7 @@ class JobRunner:
                 "outcome": decision.outcome,
             }
             trace.append(entry)
-            self.store.record_attempt(job_id, entry)
+            await asyncio.to_thread(self.store.record_attempt, job_id, entry)
 
             if decision.next_tier and mode == "auto" and decision.next_tier not in tiers:
                 tiers.append(decision.next_tier)
@@ -530,9 +543,10 @@ class JobRunner:
                 error_summary = decision.reason
             break
 
-        if self._is_cancelled(job_id):
+        if await self._is_cancelled(job_id):
             await self.browser_client.cancel(job_id)
-            self.store.finish_job(
+            await asyncio.to_thread(
+                self.store.finish_job,
                 job_id,
                 status="cancelled",
                 tier_used=final_tier,
@@ -557,7 +571,8 @@ class JobRunner:
                     self.artifacts.has_free_space, self.settings.min_free_disk_bytes
                 )
             if not has_space:
-                self.store.finish_job(
+                await asyncio.to_thread(
+                    self.store.finish_job,
                     job_id,
                     status="failed",
                     tier_used=final_tier,
@@ -607,8 +622,9 @@ class JobRunner:
                     item_selector_type,
                     self.settings.max_extract_items,
                 )
-            if self._is_cancelled(job_id):
-                self.store.finish_job(
+            if await self._is_cancelled(job_id):
+                await asyncio.to_thread(
+                    self.store.finish_job,
                     job_id,
                     status="cancelled",
                     tier_used=final_tier,
@@ -622,13 +638,15 @@ class JobRunner:
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.json", parsed["json_text"])
             await asyncio.to_thread(self.artifacts.save_text, job_id, "result.csv", parsed["csv_text"])
             if parsed.get("records"):
-                self.store.save_extraction_records(
+                await asyncio.to_thread(
+                    self.store.save_extraction_records,
                     job_id,
                     profile["id"] if profile else None,
                     parsed["records"],
                 )
 
-        self.store.finish_job(
+        await asyncio.to_thread(
+            self.store.finish_job,
             job_id,
             status=final_state,
             tier_used=final_tier,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import sys
 import time
@@ -13,11 +14,15 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app
+import browser_worker
 import browser_worker.worker_proc as worker_proc_module
+import mcp_server.server as mcp_server_server
 import scripts.soak_check as soak_check_module
 from app.artifacts import FileArtifactStore
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
+from app.interfaces import ArtifactStore, BrowserClient, JobStore
 from app.main import create_app
 from app.store import SqliteJobStore
 from browser_worker.worker_proc import SubprocessRegistry
@@ -407,4 +412,67 @@ def test_app_requirements_do_not_include_unused_scrapling_and_lockfile_exists():
     dockerfile = (root / "app" / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY requirements.lock ." in dockerfile
     assert "pip install --no-deps -r requirements.lock" in dockerfile
+
+
+def test_package_versions_are_aligned():
+    assert app.__version__ == browser_worker.__version__ == mcp_server_server.SERVER_VERSION
+    assert app.__version__ == "0.2.5"
+
+
+def test_interfaces_match_concrete_methods():
+    interface_pairs = [
+        (
+            JobStore,
+            SqliteJobStore,
+            {
+                "create_job",
+                "get_job",
+                "list_jobs",
+                "claim_next_job",
+                "renew_lease",
+                "reclaim_expired_leases",
+                "request_cancel",
+                "record_attempt",
+                "save_extraction_records",
+                "get_extraction_records",
+                "finish_job",
+                "requeue_job",
+                "sweep_expired_jobs",
+            },
+        ),
+        (BrowserClient, HttpBrowserClient, {"health", "fetch", "cancel"}),
+        (
+            ArtifactStore,
+            FileArtifactStore,
+            {
+                "save_text",
+                "read_text",
+                "read_slice",
+                "disk_usage",
+                "has_free_space",
+                "sweep_expired",
+            },
+        ),
+    ]
+
+    def _params(func: Any) -> list[tuple[str, bool]]:
+        sig = inspect.signature(func)
+        return [
+            (name, param.default is inspect.Parameter.empty)
+            for name, param in sig.parameters.items()
+            if name != "self"
+        ]
+
+    for protocol, concrete, expected_methods in interface_pairs:
+        protocol_methods = {
+            name
+            for name, member in inspect.getmembers(protocol, predicate=inspect.isfunction)
+            if not name.startswith("_")
+        }
+        assert protocol_methods == expected_methods
+        for method_name in expected_methods:
+            assert hasattr(concrete, method_name), f"{concrete.__name__} missing {method_name}"
+            assert _params(getattr(protocol, method_name)) == _params(
+                getattr(concrete, method_name)
+            ), f"{protocol.__name__}.{method_name} signature drift"
 

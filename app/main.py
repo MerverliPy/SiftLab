@@ -1,4 +1,4 @@
-"""SiftLab v0.1.0 FastAPI application (REST API + dark-slate HTMX Web UI)."""
+"""SiftLab FastAPI application (REST API + dark-slate HTMX Web UI)."""
 
 from __future__ import annotations
 

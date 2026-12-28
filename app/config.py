@@ -1,4 +1,4 @@
-"""Environment-driven configuration for SiftLab v0.1.0."""
+"""Environment-driven configuration for SiftLab."""
 
 from __future__ import annotations
 

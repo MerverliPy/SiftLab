@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
     created_at TEXT NOT NULL
 );
 
+-- Reserved for future runtime settings; retained so legacy DB schemas stay compatible.
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -820,18 +821,3 @@ class SqliteJobStore:
                 (_utc_now(), key_id),
             )
             return cur.rowcount > 0
-
-    def get_setting(self, key: str, default: str | None = None) -> str | None:
-        with self._read_conn() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-            return row["value"] if row else default
-
-    def set_setting(self, key: str, value: str) -> None:
-        with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (key, value, _utc_now()),
-            )

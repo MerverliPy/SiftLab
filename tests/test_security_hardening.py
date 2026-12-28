@@ -13,7 +13,11 @@ from fastapi.testclient import TestClient
 
 from app.artifacts import FileArtifactStore
 from app.config import Settings
-from app.main import create_app
+from app.main import (
+    LOGIN_RATE_LIMIT_MAX_BUCKETS,
+    LOGIN_RATE_LIMIT_MAX_FAILURES,
+    create_app,
+)
 from app.parser import extract_fields, extract_records, render_csv
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, validate_and_pin_host
 from app.store import SqliteJobStore
@@ -214,7 +218,7 @@ def test_settings_rejects_placeholder_and_strict_dev_secrets(monkeypatch):
 
 
 def test_login_sets_secure_cookie_over_https_and_rate_limits_failures(tmp_path: Path):
-    cfg = _make_settings(tmp_path)
+    cfg = _make_settings(tmp_path, trusted_proxies=("testclient",))
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
 
@@ -234,6 +238,127 @@ def test_login_sets_secure_cookie_over_https_and_rate_limits_failures(tmp_path: 
         r = client.post("/login", data={"password": "wrong"})
         statuses.append(r.status_code)
     assert 429 in statuses
+
+
+def test_untrusted_peer_cannot_spoof_forwarded_headers(tmp_path: Path):
+    cfg = _make_settings(tmp_path, trusted_proxies=(), cookie_secure=False)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    proto_resp = client.post(
+        "/login",
+        data={"password": "test-password"},
+        headers={"X-Forwarded-Proto": "https"},
+        follow_redirects=False,
+    )
+    assert proto_resp.status_code == 303
+    assert "secure" not in proto_resp.headers.get("set-cookie", "").lower()
+
+    spoofed_csrf = client.post(
+        "/api/v1/keys",
+        data={"name": "evil", "scopes": ["jobs:read"]},
+        headers={
+            "X-Forwarded-Host": "evil.example",
+            "Origin": "https://evil.example",
+        },
+    )
+    assert spoofed_csrf.status_code == 403
+
+    client.cookies.clear()
+    for idx in range(LOGIN_RATE_LIMIT_MAX_FAILURES):
+        resp = client.post(
+            "/login",
+            data={"password": "wrong"},
+            headers={"X-Forwarded-For": f"203.0.113.{idx + 1}"},
+        )
+        assert resp.status_code == 401
+    blocked = client.post(
+        "/login",
+        data={"password": "test-password"},
+        headers={"X-Forwarded-For": "198.51.100.1"},
+    )
+    assert blocked.status_code == 429
+
+
+def test_trusted_proxy_honors_forwarded_headers(tmp_path: Path):
+    cfg = _make_settings(
+        tmp_path,
+        trusted_proxies=("127.0.0.1", "::1", "testclient"),
+        cookie_secure=False,
+    )
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    ok = client.post(
+        "/login",
+        data={"password": "test-password"},
+        headers={"X-Forwarded-Proto": "https"},
+        follow_redirects=False,
+    )
+    assert ok.status_code == 303
+    assert "secure" in ok.headers.get("set-cookie", "").lower()
+
+    loopback = TestClient(app, client=("127.0.0.1", 50000))
+    loopback_ok = loopback.post(
+        "/login",
+        data={"password": "test-password"},
+        headers={"X-Forwarded-Proto": "https"},
+        follow_redirects=False,
+    )
+    assert loopback_ok.status_code == 303
+    assert "secure" in loopback_ok.headers.get("set-cookie", "").lower()
+
+    client.cookies.clear()
+    for _ in range(LOGIN_RATE_LIMIT_MAX_FAILURES):
+        resp = client.post(
+            "/login",
+            data={"password": "wrong"},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert resp.status_code == 401
+    blocked_a = client.post(
+        "/login",
+        data={"password": "wrong"},
+        headers={"X-Forwarded-For": "203.0.113.10"},
+    )
+    assert blocked_a.status_code == 429
+    other_b = client.post(
+        "/login",
+        data={"password": "wrong"},
+        headers={"X-Forwarded-For": "203.0.113.20"},
+    )
+    assert other_b.status_code == 401
+
+
+def test_login_failure_buckets_are_pruned_and_bounded(tmp_path: Path):
+    cfg = _make_settings(tmp_path, trusted_proxies=("testclient",))
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    last_ip = ""
+    for idx in range(LOGIN_RATE_LIMIT_MAX_BUCKETS + 25):
+        last_ip = f"10.{idx // 256}.{idx % 256}.1"
+        resp = client.post(
+            "/login",
+            data={"password": "wrong"},
+            headers={"X-Forwarded-For": last_ip},
+        )
+        assert resp.status_code == 401
+
+    buckets = app.state.login_failures
+    assert len(buckets) <= LOGIN_RATE_LIMIT_MAX_BUCKETS
+    assert last_ip in buckets
+
+
+def test_trusted_proxies_csv_setting_defaults_and_empty(monkeypatch):
+    monkeypatch.delenv("SIFTLAB_TRUSTED_PROXIES", raising=False)
+    assert Settings.from_env().trusted_proxies == ("127.0.0.1", "::1")
+
+    monkeypatch.setenv("SIFTLAB_TRUSTED_PROXIES", " 127.0.0.1,10.0.0.0/8 ,, ::1 ")
+    assert Settings.from_env().trusted_proxies == ("127.0.0.1", "10.0.0.0/8", "::1")
+
+    monkeypatch.setenv("SIFTLAB_TRUSTED_PROXIES", "")
+    assert Settings.from_env().trusted_proxies == ()
 
 
 def test_csrf_origin_check_blocks_cross_origin_cookie_post_allows_same_origin_and_bearer(tmp_path: Path):

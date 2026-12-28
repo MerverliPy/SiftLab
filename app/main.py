@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import html as html_lib
+import ipaddress
 import sqlite3
 import time
 from collections import defaultdict, deque
@@ -41,6 +42,7 @@ VALID_MODES = frozenset({"auto", "http", "dynamic", "stealth"})
 UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 LOGIN_RATE_LIMIT_MAX_FAILURES = 10
 LOGIN_RATE_LIMIT_WINDOW_S = 300.0
+LOGIN_RATE_LIMIT_MAX_BUCKETS = 1024
 CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
 PROFILE_NOT_FOUND_ERROR = "Profile not found"
 
@@ -141,23 +143,48 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
     login_failures: dict[str, deque[float]] = defaultdict(deque)
+    app.state.login_failures = login_failures
+
+    def _is_trusted_proxy(request: Request) -> bool:
+        peer = request.client.host if request.client else ""
+        if not peer:
+            return False
+        for entry in cfg.trusted_proxies:
+            if entry == "*" or entry == peer:
+                return True
+            try:
+                network = ipaddress.ip_network(entry, strict=False)
+                address = ipaddress.ip_address(peer)
+            except ValueError:
+                continue
+            if address in network:
+                return True
+        return False
 
     def _client_ip(request: Request) -> str:
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            return forwarded.split(",", 1)[0].strip() or "unknown"
+        if _is_trusted_proxy(request):
+            forwarded = request.headers.get("x-forwarded-for", "")
+            if forwarded:
+                return forwarded.split(",", 1)[0].strip() or "unknown"
         return request.client.host if request.client else "unknown"
 
     def _is_https_request(request: Request) -> bool:
         if cfg.cookie_secure or request.url.scheme == "https":
             return True
+        if not _is_trusted_proxy(request):
+            return False
         proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
         return proto == "https"
 
     def _check_csrf_origin(request: Request) -> None:
         if request.method.upper() not in UNSAFE_HTTP_METHODS:
             return
-        host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",", 1)[0].strip().lower()
+        forwarded_host = (
+            request.headers.get("x-forwarded-host", "")
+            if _is_trusted_proxy(request)
+            else ""
+        )
+        host = (forwarded_host or request.headers.get("host") or "").split(",", 1)[0].strip().lower()
         if not host:
             return
         origin = request.headers.get("origin")
@@ -234,9 +261,12 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def login_submit(request: Request, password: str = Form(...)) -> Response:
         client_ip = _client_ip(request)
         now = time.monotonic()
-        attempts = login_failures[client_ip]
-        while attempts and now - attempts[0] > LOGIN_RATE_LIMIT_WINDOW_S:
-            attempts.popleft()
+        attempts = login_failures.get(client_ip)
+        if attempts is None:
+            attempts = deque()
+        else:
+            while attempts and now - attempts[0] > LOGIN_RATE_LIMIT_WINDOW_S:
+                attempts.popleft()
         if len(attempts) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
             return templates.TemplateResponse(
                 request,
@@ -245,6 +275,15 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 status_code=429,
             )
         if not hmac.compare_digest(password, cfg.admin_password):
+            for ip, entries in list(login_failures.items()):
+                if not entries or now - entries[-1] > LOGIN_RATE_LIMIT_WINDOW_S:
+                    login_failures.pop(ip, None)
+            if client_ip not in login_failures:
+                if len(login_failures) >= LOGIN_RATE_LIMIT_MAX_BUCKETS:
+                    oldest = next(iter(login_failures), None)
+                    if oldest is not None:
+                        login_failures.pop(oldest, None)
+                login_failures[client_ip] = attempts
             attempts.append(now)
             return templates.TemplateResponse(request, "login.html", {"error": "Invalid password"}, status_code=401)
         login_failures.pop(client_ip, None)

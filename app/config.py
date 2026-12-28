@@ -12,6 +12,7 @@ DEV_SESSION_SECRET = "dev-session-secret-change-me"
 DEV_WORKER_TOKEN = "dev-worker-token-change-me"
 PLACEHOLDER_SECRET_PREFIX = "change-me-"
 DEFAULT_SSRF_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
+DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -19,6 +20,13 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_csv(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _env_ports(name: str) -> frozenset[int] | None:
@@ -81,6 +89,7 @@ class Settings:
     cookie_secure: bool = False
     strict_secrets: bool = False
     ssrf_allowed_ports: frozenset[int] | None = None
+    trusted_proxies: tuple[str, ...] = DEFAULT_TRUSTED_PROXIES
 
     @property
     def db_path(self) -> Path:
@@ -157,4 +166,5 @@ class Settings:
             cookie_secure=_env_bool("SIFTLAB_COOKIE_SECURE", False),
             strict_secrets=strict_secrets,
             ssrf_allowed_ports=_env_ports("SSRF_PROXY_ALLOWED_PORTS"),
+            trusted_proxies=_env_csv("SIFTLAB_TRUSTED_PROXIES", DEFAULT_TRUSTED_PROXIES),
         )

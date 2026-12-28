@@ -41,14 +41,22 @@ tier = req["tier"]
 wait_for = req.get("wait_for_selector")
 max_response_bytes = req.get("max_response_bytes")
 proxy = os.getenv("SSRF_EGRESS_PROXY") or None
+proxy_token = (os.getenv("SSRF_PROXY_TOKEN") or "").strip() or None
 t0 = time.monotonic()
+
+proxy_config = None
+if proxy:
+    proxy_config = {"server": proxy}
+    if proxy_token:
+        proxy_config["username"] = "siftlab"
+        proxy_config["password"] = proxy_token
 
 try:
     if tier == "stealth":
         from scrapling.fetchers import StealthyFetcher
         kwargs = {"headless": True, "network_idle": True}
-        if proxy:
-            kwargs["proxy"] = proxy
+        if proxy_config:
+            kwargs["proxy"] = proxy_config
         if wait_for:
             kwargs["wait_selector"] = wait_for
         page = StealthyFetcher.fetch(url, **kwargs)
@@ -58,8 +66,8 @@ try:
     else:
         from playwright.sync_api import sync_playwright
         launch_kwargs = {"headless": True}
-        if proxy:
-            launch_kwargs["proxy"] = {"server": proxy}
+        if proxy_config:
+            launch_kwargs["proxy"] = proxy_config
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kwargs)
             try:

@@ -12,7 +12,7 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
@@ -117,6 +117,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         max_headers=cfg.ssrf_proxy_max_headers,
         max_header_bytes=cfg.ssrf_proxy_max_header_bytes,
         allowed_ports=cfg.ssrf_allowed_ports,
+        proxy_token=cfg.ssrf_proxy_token,
     )
     runner = JobRunner(
         settings=cfg,
@@ -130,7 +131,13 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def lifespan(_app: FastAPI):
         if start_background:
             await proxy.start()
-            runner.proxy_url = f"http://127.0.0.1:{proxy.port}"
+            if cfg.ssrf_proxy_token:
+                encoded_token = quote(cfg.ssrf_proxy_token, safe="")
+                runner.proxy_url = (
+                    f"http://siftlab:{encoded_token}@127.0.0.1:{proxy.port}"
+                )
+            else:
+                runner.proxy_url = f"http://127.0.0.1:{proxy.port}"
             await runner.start()
         try:
             yield

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 import pytest
 
@@ -462,6 +463,105 @@ async def test_proxy_total_header_bytes_cap_returns_431():
         await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
     finally:
         await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_ssrf_block_sets_explicit_header():
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, allow_private=False)
+    await proxy.start()
+    try:
+        connect_resp = await _exchange(
+            asyncio.open_connection,
+            proxy.port,
+            b"CONNECT 127.0.0.1:22 HTTP/1.1\r\nHost: 127.0.0.1:22\r\n\r\n",
+        )
+        assert connect_resp.startswith(b"HTTP/1.1 403")
+        assert b"X-SiftLab-SSRF-Blocked: 1\r\n" in connect_resp
+
+        http_resp = await _exchange(
+            asyncio.open_connection,
+            proxy.port,
+            b"GET http://100.64.0.42:8080/ HTTP/1.1\r\nHost: 100.64.0.42\r\n\r\n",
+        )
+        assert http_resp.startswith(b"HTTP/1.1 403")
+        assert b"X-SiftLab-SSRF-Blocked: 1\r\n" in http_resp
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_token_enforces_407_for_http_and_connect_without_slot_leak():
+    token = "secret-proxy-tok"
+    proxy = SSRFEgressProxy(
+        host="127.0.0.1",
+        port=0,
+        allow_private=True,
+        proxy_token=token,
+    )
+    await proxy.start()
+    upstream_requests: list[bytes] = []
+
+    async def handle_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            request = await reader.readuntil(b"\r\n\r\n")
+            upstream_requests.append(request)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    upstream = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    valid_auth = base64.b64encode(f"siftlab:{token}".encode("ascii")).decode("ascii")
+    try:
+        auth_failure_cases = [
+            b"GET http://93.184.216.34/ HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n",
+            (
+                b"GET http://93.184.216.34/ HTTP/1.1\r\nHost: 93.184.216.34\r\n"
+                b"Proxy-Authorization: Basic d3Jvbmc=\r\n\r\n"
+            ),
+            b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n",
+            (
+                b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n"
+                b"Proxy-Authorization: Basic d3Jvbmc=\r\n\r\n"
+            ),
+        ]
+        for payload in auth_failure_cases:
+            response = await _exchange(asyncio.open_connection, proxy.port, payload)
+            assert response.startswith(b"HTTP/1.1 407 Proxy Authentication Required"), response
+            assert b'Proxy-Authenticate: Basic realm="siftlab-proxy"\r\n' in response, response
+            await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+            assert proxy.stats()["active_connections"] == 0
+
+        assert upstream_requests == []
+
+        valid_payload = (
+            f"GET http://127.0.0.1:{upstream_port}/ok HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{upstream_port}\r\n"
+            f"Proxy-Authorization: Basic {valid_auth}\r\n"
+            "X-Test: keep\r\n"
+            "Proxy-Connection: keep-alive\r\n"
+            "\r\n"
+        ).encode("ascii")
+        response = await _exchange(asyncio.open_connection, proxy.port, valid_payload)
+        assert response.startswith(b"HTTP/1.1 200 OK"), response
+        assert response.endswith(b"ok")
+
+        assert len(upstream_requests) == 1
+        forwarded = upstream_requests[0]
+        assert b"X-Test: keep\r\n" in forwarded
+        assert b"proxy-authorization" not in forwarded.lower()
+        assert b"proxy-connection" not in forwarded.lower()
+        await _wait_for_stats(proxy, lambda s: s["active_connections"] == 0)
+        assert proxy.stats()["active_connections"] == 0
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 @pytest.mark.asyncio

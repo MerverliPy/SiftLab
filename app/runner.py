@@ -23,7 +23,11 @@ from app.parser import (
     render_csv,
     render_json,
 )
-from app.ssrf_proxy import SSRFBlockedError, async_validate_and_pin_host
+from app.ssrf_proxy import (
+    SSRF_BLOCKED_HEADER,
+    SSRFBlockedError,
+    async_validate_and_pin_host,
+)
 from app.store import SqliteJobStore
 
 CANCELLED_BY_USER_ERROR = "Cancelled by user"
@@ -153,6 +157,14 @@ async def _fetch_tier1_http(
             },
         ) as client:
             async with client.stream("GET", url) as resp:
+                if resp.status_code == 403 and resp.headers.get(SSRF_BLOCKED_HEADER) == "1":
+                    detail_bytes = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        detail_bytes.extend(chunk[: 512 - len(detail_bytes)])
+                        if len(detail_bytes) >= 512:
+                            break
+                    detail = detail_bytes.decode("utf-8", errors="replace").strip()
+                    raise SSRFBlockedError(detail or "SSRF blocked by egress proxy")
                 body = bytearray()
                 async for chunk in resp.aiter_bytes():
                     if len(body) + len(chunk) > max_bytes:
@@ -173,6 +185,8 @@ async def _fetch_tier1_http(
                     "html": body.decode(encoding, errors="replace"),
                     "duration_ms": int((time.monotonic() - t0) * 1000),
                 }
+    except SSRFBlockedError:
+        raise
     except Exception as exc:
         return {
             "ok": False,

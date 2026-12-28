@@ -76,6 +76,7 @@ class Settings:
     poll_interval_s: float
     process_pool_workers: int
     ssrf_proxy_host: str = "127.0.0.1"
+    ssrf_proxy_token: str | None = None
     max_http_response_bytes: int = 10_485_760
     max_browser_response_bytes: int = 10_485_760
     max_queued_jobs_per_key: int = 50
@@ -149,6 +150,7 @@ class Settings:
             allow_private_networks=_env_bool("SIFTLAB_ALLOW_PRIVATE_NETWORKS", False),
             ssrf_proxy_host=os.getenv("SSRF_PROXY_HOST", "127.0.0.1"),
             ssrf_proxy_port=int(os.getenv("SSRF_PROXY_PORT", "8899")),
+            ssrf_proxy_token=(os.getenv("SSRF_PROXY_TOKEN") or "").strip() or None,
             artifact_retention_days=max(1, int(os.getenv("ARTIFACT_RETENTION_DAYS", "30"))),
             lease_duration_s=max(30, int(os.getenv("LEASE_DURATION_S", "90"))),
             poll_interval_s=max(0.05, float(os.getenv("POLL_INTERVAL_S", "0.5"))),

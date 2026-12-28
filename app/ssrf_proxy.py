@@ -8,6 +8,8 @@ requiring NET_ADMIN container privileges.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hmac
 import ipaddress
 import socket
 from dataclasses import dataclass
@@ -19,6 +21,10 @@ ALLOWED_SCHEMES = {"http", "https"}
 DEFAULT_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
 TOO_MANY_REQUESTS_MESSAGE = "Too Many Requests"
 HEADER_TOO_LARGE_MESSAGE = "Request Header Fields Too Large"
+SSRF_BLOCKED_HEADER = "X-SiftLab-SSRF-Blocked"
+PROXY_AUTH_REQUIRED_MESSAGE = "Proxy Authentication Required"
+PROXY_AUTH_REALM = 'Basic realm="siftlab-proxy"'
+PROXY_AUTH_USERNAME = "siftlab"
 
 
 class SSRFBlockedError(ValueError):
@@ -208,12 +214,14 @@ class SSRFEgressProxy:
         max_headers: int = 100,
         max_header_bytes: int = 65536,
         allowed_ports: frozenset[int] | None = None,
+        proxy_token: str | None = None,
     ) -> None:
         self.host = host
         self._requested_port = port
         self.port = port
         self.allow_private = allow_private
         self.allowed_ports = allowed_ports
+        self.proxy_token = proxy_token or None
         self.idle_timeout_s = idle_timeout_s
         self.max_connections = max_connections
         self.max_conns_per_host = max_conns_per_host
@@ -250,14 +258,23 @@ class SSRFEgressProxy:
             await self._server.wait_closed()
             self._server = None
 
-    async def _send_error(self, writer: asyncio.StreamWriter, status: int, message: str) -> None:
+    async def _send_error(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        message: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         body = message.encode("utf-8")
-        writer.write(
+        headers = (
             f"HTTP/1.1 {status} {message}\r\n"
             f"Content-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n".encode("ascii")
-            + body
+            f"Connection: close\r\n"
         )
+        if extra_headers:
+            for name, value in extra_headers.items():
+                headers += f"{name}: {value}\r\n"
+        writer.write((headers + "\r\n").encode("ascii") + body)
         await writer.drain()
         writer.close()
         await writer.wait_closed()
@@ -269,6 +286,26 @@ class SSRFEgressProxy:
     async def _reject_431(self, writer: asyncio.StreamWriter) -> None:
         self._rejected_431 += 1
         await self._send_error(writer, 431, HEADER_TOO_LARGE_MESSAGE)
+
+    def _proxy_authorization_valid(self, headers: list[bytes]) -> bool:
+        if not self.proxy_token:
+            return True
+        credentials = f"{PROXY_AUTH_USERNAME}:{self.proxy_token}".encode("utf-8")
+        expected = b"Basic " + base64.b64encode(credentials)
+        for hdr in headers:
+            name, sep, value = hdr.partition(b":")
+            if sep and name.strip().lower() == b"proxy-authorization":
+                if hmac.compare_digest(value.strip(), expected):
+                    return True
+        return False
+
+    async def _reject_407(self, writer: asyncio.StreamWriter) -> None:
+        await self._send_error(
+            writer,
+            407,
+            PROXY_AUTH_REQUIRED_MESSAGE,
+            extra_headers={"Proxy-Authenticate": PROXY_AUTH_REALM},
+        )
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         global_acquired = False
@@ -316,6 +353,10 @@ class SSRFEgressProxy:
                 total_bytes += len(line)
                 headers.append(line)
 
+            if not self._proxy_authorization_valid(headers):
+                await self._reject_407(writer)
+                return
+
             try:
                 pinned = await async_validate_and_pin_host(
                     target,
@@ -323,7 +364,12 @@ class SSRFEgressProxy:
                     allowed_ports=self.allowed_ports,
                 )
             except SSRFBlockedError as exc:
-                await self._send_error(writer, 403, f"SSRF Blocked: {exc}")
+                await self._send_error(
+                    writer,
+                    403,
+                    f"SSRF Blocked: {exc}",
+                    extra_headers={SSRF_BLOCKED_HEADER: "1"},
+                )
                 return
 
             if self._active_by_ip.get(pinned.pinned_ip, 0) >= self.max_conns_per_host:

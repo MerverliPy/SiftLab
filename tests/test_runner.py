@@ -13,11 +13,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 import app.artifacts as artifacts_module
 import app.runner as runner_module
 from app.artifacts import FileArtifactStore
 from app.config import Settings
 from app.runner import JobRunner, _fetch_tier1_http
+from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy
 from app.store import SqliteJobStore
 
 
@@ -116,6 +119,108 @@ async def test_bounded_job_claiming_never_exceeds_concurrency_slots(tmp_path: Pa
     finally:
         release.set()
         await runner.stop()
+
+
+@pytest.mark.parametrize(
+    "blocked_target",
+    [
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/internal",
+    ],
+)
+async def test_tier1_redirect_blocked_by_ssrf_proxy_marks_job_blocked_without_escalating(
+    tmp_path: Path, monkeypatch, blocked_target: str
+):
+    redirect_state = {"location": blocked_target}
+    upstream_request_seen = asyncio.Event()
+
+    async def handle_upstream(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            upstream_request_seen.set()
+            writer.write(
+                (
+                    "HTTP/1.1 302 Found\r\n"
+                    f"Location: {redirect_state['location']}\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    upstream = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    real_open_connection = asyncio.open_connection
+
+    async def redirecting_open_connection(host: str, port: int, **kwargs: Any):
+        if host == "93.184.216.34":
+            return await real_open_connection("127.0.0.1", upstream_port, **kwargs)
+        return await real_open_connection(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", redirecting_open_connection)
+
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, allow_private=False)
+    await proxy.start()
+    proxy_url = f"http://127.0.0.1:{proxy.port}"
+    try:
+        with pytest.raises(SSRFBlockedError):
+            await _fetch_tier1_http(
+                "http://93.184.216.34/redirect",
+                proxy_url=proxy_url,
+                allow_private=False,
+                timeout_s=5.0,
+            )
+        assert upstream_request_seen.is_set()
+
+        settings = _make_settings(tmp_path)
+        store = SqliteJobStore(settings.db_path)
+        store.initialize()
+        artifacts = FileArtifactStore(settings.artifacts_dir)
+        job = store.create_job("http://93.184.216.34/redirect", mode="auto")
+
+        class _RecordingBrowserClient:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            async def health(self) -> dict[str, Any]:
+                return {"status": "online"}
+
+            async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+                self.calls.append(kwargs)
+                raise AssertionError("browser fetch must not be called for SSRF block")
+
+            async def cancel(self, job_id: str) -> bool:
+                return True
+
+        browser = _RecordingBrowserClient()
+        runner = JobRunner(
+            settings,
+            store,
+            artifacts,
+            browser,
+            proxy_url=proxy_url,
+        )
+        await runner._execute_job(job)
+
+        finished = store.get_job(job["id"])
+        assert finished is not None
+        assert finished["status"] == "blocked"
+        assert finished["http_status"] == 403
+        assert browser.calls == []
+        attempts = store.get_attempts(job["id"])
+        assert len(attempts) == 1
+        assert attempts[0]["escalation_reason"] == "ssrf_blocked"
+        assert attempts[0]["outcome"] == "blocked"
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
 
 
 async def test_fetch_tier1_http_streams_and_aborts_past_max_bytes(monkeypatch):

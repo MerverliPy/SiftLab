@@ -76,9 +76,17 @@
     <div class="text-xs space-y-2 font-mono">
       <div class="flex justify-between"><span>App Version</span><span class="text-white">v{{ version }}</span></div>
       <div class="flex justify-between"><span>Browser Worker</span><span class="text-white">{{ bw_status }}</span></div>
+      <div class="flex justify-between"><span>Worker Active / Max Browsers</span><span class="text-white">{{ bw_detail.active_browsers | default(0) }} / {{ bw_detail.max_browsers | default(0) }}</span></div>
+      <div class="flex justify-between"><span>Worker Requests Served</span><span class="text-white">{{ bw_detail.requests_served | default(0) }}</span></div>
+      <div class="flex justify-between"><span>Worker RSS Memory</span><span class="text-white">{{ "%.1f"|format(bw_detail.rss_mb | default(0)) }} MB</span></div>
+      <div class="flex justify-between"><span>/data Free Disk</span><span class="text-white">{{ "%.1f"|format(disk.free_bytes / 1073741824) }} GB</span></div>
+      <div class="flex justify-between"><span>/data Used / Total Disk</span><span class="text-white">{{ "%.1f"|format(disk.used_bytes / 1073741824) }} GB / {{ "%.1f"|format(disk.total_bytes / 1073741824) }} GB</span></div>
       <div class="flex justify-between"><span>Private Networks (SSRF)</span><span class="text-white">{% if allow_private %}Allowed (opt-in){% else %}Blocked (default-deny){% endif %}</span></div>
       <div class="flex justify-between"><span>Artifact Retention</span><span class="text-white">{{ retention_days }} days</span></div>
     </div>
+    {% if disk_low %}
+    <div class="text-xs text-amber-300 bg-amber-950 border border-amber-700/50 rounded-md px-3 py-2">Disk space under /data is below the configured minimum threshold.</div>
+    {% endif %}
   </div>
 </div>
 {% endblock %}

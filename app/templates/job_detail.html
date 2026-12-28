@@ -110,17 +110,46 @@
 </div>
 {% endif %}
 
-<div class="grid md:grid-cols-2 gap-4">
-  <div class="bg-panel border border-line rounded-lg p-4">
-    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-2">Clean Markdown</h2>
-    <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ markdown or "No Markdown captured yet." }}</pre>
+<div class="bg-panel border border-line rounded-lg p-4" id="artifact-viewer">
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <div class="flex flex-wrap items-center gap-2" role="tablist" aria-label="Job artifacts">
+      <button type="button" role="tab" class="artifact-tab active" data-artifact-tab="markdown" onclick="showArtifactTab('markdown')">Markdown</button>
+      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="json" onclick="showArtifactTab('json')">JSON</button>
+      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="csv" onclick="showArtifactTab('csv')">CSV</button>
+      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="raw" onclick="showArtifactTab('raw')">Raw HTML</button>
+    </div>
+    <button type="button" id="copy-artifact-btn" onclick="copyArtifactText()" class="px-2.5 py-1 rounded bg-accent text-slate-950 text-xs font-semibold">Copy</button>
   </div>
-  <div class="bg-panel border border-line rounded-lg p-4">
-    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-2">JSON Export</h2>
-    <pre class="text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or "No JSON captured yet." }}</pre>
-  </div>
+  <pre id="artifact-panel-markdown" class="artifact-panel text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ markdown or "No Markdown captured yet." }}</pre>
+  <pre id="artifact-panel-json" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or "No JSON captured yet." }}</pre>
+  <pre id="artifact-panel-csv" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ csv_text or "No CSV captured yet." }}</pre>
+  <pre id="artifact-panel-raw" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ raw_html or "No raw HTML captured yet." }}</pre>
 </div>
 <script>
+  let activeArtifactTab = 'markdown';
+  function showArtifactTab(tab) {
+    activeArtifactTab = tab;
+    ['markdown', 'json', 'csv', 'raw'].forEach(function(name) {
+      const panel = document.getElementById('artifact-panel-' + name);
+      if (panel) panel.classList.toggle('hidden', name !== tab);
+      const btn = document.querySelector('[data-artifact-tab="' + name + '"]');
+      if (btn) btn.classList.toggle('active', name === tab);
+    });
+  }
+  async function copyArtifactText() {
+    const panel = document.getElementById('artifact-panel-' + activeArtifactTab);
+    if (!panel) return;
+    const text = panel.textContent || '';
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+      const btn = document.getElementById('copy-artifact-btn');
+      if (btn) {
+        const old = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(function() { btn.textContent = old; }, 1200);
+      }
+    }
+  }
   async function cancelJob(jobId) {
     const res = await fetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST' });
     if (res.ok) {

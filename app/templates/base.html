@@ -4,24 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{% block title %}SiftLab{% endblock %} — Self-Hosted Adaptive Web Extraction</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            canvas: '#0B1120',
-            panel: '#111827',
-            card: '#1E293B',
-            line: '#334155',
-            accent: '#38BDF8',
-          }
-        }
-      }
-    }
-  </script>
+  <link rel="stylesheet" href="/static/siftlab.css" />
+  <script src="/static/htmx.min.js"></script>
 </head>
 <body class="bg-canvas text-slate-100 min-h-screen font-sans antialiased">
   <header class="border-b border-line bg-panel/90 backdrop-blur sticky top-0 z-20">

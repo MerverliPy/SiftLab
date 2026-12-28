@@ -277,3 +277,106 @@ def test_ui_renders_cancel_rerun_profile_actions_and_key_revoke_controls(tmp_pat
     assert "new-key-banner" in settings.text
     assert "revokeApiKey(" in settings.text
 
+
+def test_ui_serves_self_hosted_static_assets_without_external_cdns(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+
+    css = client.get("/static/siftlab.css")
+    assert css.status_code == 200
+    assert css.headers["content-type"].startswith("text/css")
+
+    htmx = client.get("/static/htmx.min.js")
+    assert htmx.status_code == 200
+    assert "2.0.4" in htmx.text
+
+    login_page = client.get("/login")
+    assert login_page.status_code == 200
+    assert "/static/siftlab.css" in login_page.text
+    assert "cdn.tailwindcss.com" not in login_page.text
+    assert "unpkg.com" not in login_page.text
+
+    client.post("/login", data={"password": "test-password"})
+    jobs_page = client.get("/jobs")
+    assert jobs_page.status_code == 200
+    assert "/static/siftlab.css" in jobs_page.text
+    assert "/static/htmx.min.js" in jobs_page.text
+    assert "cdn.tailwindcss.com" not in jobs_page.text
+    assert "unpkg.com" not in jobs_page.text
+
+
+def test_settings_ui_renders_worker_metrics_and_disk_usage(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+
+    async def fake_health(self: HttpBrowserClient) -> dict[str, Any]:
+        return {
+            "status": "online",
+            "active_browsers": 2,
+            "max_browsers": 4,
+            "requests_served": 17,
+            "rss_mb": 123.4,
+        }
+
+    monkeypatch.setattr(HttpBrowserClient, "health", fake_health)
+
+    disk_state = {
+        "used_bytes": 2 * 1024**3,
+        "free_bytes": 6 * 1024**3,
+        "total_bytes": 8 * 1024**3,
+    }
+    disk_calls: list[int] = []
+
+    def fake_disk_usage(self: FileArtifactStore) -> dict[str, int]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("disk_usage must be offloaded with asyncio.to_thread")
+        disk_calls.append(1)
+        return dict(disk_state)
+
+    monkeypatch.setattr(FileArtifactStore, "disk_usage", fake_disk_usage, raising=False)
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get("/settings")
+    assert resp.status_code == 200
+    text = resp.text
+    assert "2 / 4" in text
+    assert "17" in text
+    assert "123.4 MB" in text
+    assert "/data" in text
+    assert "6.0 GB" in text
+    assert "8.0 GB" in text
+    assert disk_calls == [1]
+
+
+def test_job_detail_ui_renders_tabbed_markdown_json_csv_and_escaped_raw_html(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/tabbed", mode="http")
+    artifacts.save_text(job["id"], "content.md", "# Markdown Export\n\nHello")
+    artifacts.save_text(job["id"], "result.json", '{"title": "Example"}')
+    artifacts.save_text(job["id"], "result.csv", "field,value\ntitle,Example\n")
+    artifacts.save_text(
+        job["id"],
+        "raw.html",
+        '<html><body><script>alert("xss")</script></body></html>',
+    )
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(f"/jobs/{job['id']}")
+    assert resp.status_code == 200
+    text = resp.text
+    for label in ("Markdown", "JSON", "CSV", "Raw HTML"):
+        assert label in text
+    assert "&lt;script&gt;" in text
+    assert "<script>alert(" not in text
+    assert "Copy" in text
+

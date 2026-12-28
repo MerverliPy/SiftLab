@@ -16,6 +16,7 @@ from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
@@ -37,6 +38,7 @@ from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and
 from app.store import SqliteJobStore
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
+STATIC_DIR = Path(__file__).parent / "static"
 SESSION_COOKIE = "siftlab_session"
 VALID_MODES = frozenset({"auto", "http", "dynamic", "stealth"})
 UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -148,6 +150,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 await proxy.stop()
 
     app = FastAPI(title="SiftLab", version=__version__, lifespan=lifespan)
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
     login_failures: dict[str, deque[float]] = defaultdict(deque)
@@ -730,8 +733,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def ui_settings(request: Request) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
-        bw = await browser_client.health()
-        keys = await asyncio.to_thread(store.list_api_keys)
+        bw, keys, disk = await asyncio.gather(
+            browser_client.health(),
+            asyncio.to_thread(store.list_api_keys),
+            asyncio.to_thread(artifacts.disk_usage),
+        )
         return templates.TemplateResponse(
             request,
             "settings.html",
@@ -743,6 +749,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "keys": keys,
                 "allow_private": cfg.allow_private_networks,
                 "retention_days": cfg.artifact_retention_days,
+                "disk": disk,
+                "disk_low": disk["free_bytes"] < cfg.min_free_disk_bytes,
                 "valid_scopes": sorted(VALID_SCOPES),
             },
         )

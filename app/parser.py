@@ -17,6 +17,7 @@ from lxml import html as lxml_html
 from markdownify import markdownify as md_convert
 
 PROFILE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+ATTR_NAME_RE = re.compile(r"^[A-Za-z_:][A-Za-z0-9_.:-]{0,63}$")
 CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -50,10 +51,17 @@ def _similarity_score(fp: dict[str, Any], candidate: Any) -> float:
     if candidate.name == fp.get("tag"):
         score += 0.25
 
-    # Exact id / aria-label / data-testid attributes
+    # Exact id / aria-label / data-testid / semantic meta attributes
     fp_attrs = fp.get("attrs", {})
     cand_attrs = getattr(candidate, "attrs", {}) or {}
-    for key, weight in (("id", 0.30), ("data-testid", 0.20), ("aria-label", 0.15)):
+    for key, weight in (
+        ("id", 0.30),
+        ("data-testid", 0.20),
+        ("aria-label", 0.15),
+        ("name", 0.15),
+        ("property", 0.15),
+        ("itemprop", 0.15),
+    ):
         if key in fp_attrs:
             max_score += weight
             if str(cand_attrs.get(key, "")) == str(fp_attrs[key]):
@@ -211,6 +219,19 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[A
     return None, False, None
 
 
+def _extract_element_value(el: Any, attr: str | None) -> str | None:
+    if not attr:
+        return el.get_text(" ", strip=True)
+    raw = el.get(attr)
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        val = " ".join(str(part).strip() for part in raw if str(part).strip()).strip()
+    else:
+        val = str(raw).strip()
+    return val or None
+
+
 def _extract_from_root(
     root: Any,
     selectors: list[dict[str, Any]],
@@ -226,10 +247,18 @@ def _extract_from_root(
         selector = spec["selector"]
         sel_type = spec.get("type", "css")
         adaptive = bool(spec.get("adaptive", True))
+        attr = (spec.get("attr") or "").strip() or None
 
         matched, can_fp, parent_meta = _select_direct(root, selector, sel_type)
         if matched is not None:
-            value = matched.get_text(" ", strip=True)
+            value = _extract_element_value(matched, attr)
+            if attr is not None and value is None:
+                results[name] = {
+                    "value": None,
+                    "match_mode": "missing",
+                    "similarity": 0.0,
+                }
+                continue
             results[name] = {
                 "value": value,
                 "match_mode": "direct",
@@ -254,12 +283,14 @@ def _extract_from_root(
                     best_score = score
                     best_el = candidate
             if best_el is not None and best_score >= 0.55:
-                results[name] = {
-                    "value": best_el.get_text(" ", strip=True),
-                    "match_mode": "adaptive_relocated",
-                    "similarity": best_score,
-                }
-                continue
+                relocated_value = _extract_element_value(best_el, attr)
+                if attr is None or relocated_value is not None:
+                    results[name] = {
+                        "value": relocated_value,
+                        "match_mode": "adaptive_relocated",
+                        "similarity": best_score,
+                    }
+                    continue
 
         results[name] = {
             "value": None,

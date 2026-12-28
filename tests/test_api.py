@@ -654,3 +654,72 @@ def test_delete_profile_removes_adaptive_fingerprint_file(tmp_path: Path):
     assert deleted.status_code == 200
     assert not fp_path.exists()
 
+
+def test_profile_and_lab_api_accept_valid_attr_and_reject_invalid_attr(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    artifacts = FileArtifactStore(cfg.artifacts_dir)
+    job = store.create_job("https://example.com/attr-api", mode="http")
+    artifacts.save_text(job["id"], "raw.html", '<html><body><a class="p" href="/ok">Go</a></body></html>')
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    created = client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "attr-prof",
+            "selectors": [
+                {"name": "link", "selector": "a.p", "type": "css", "attr": " href "},
+                {"name": "text", "selector": "a.p", "type": "css"},
+            ],
+        },
+    )
+    assert created.status_code == 201
+    prof = created.json()
+    assert prof["selectors"][0]["attr"] == "href"
+    assert "attr" not in prof["selectors"][1]
+
+    patched = client.patch(
+        f"/api/v1/profiles/{prof['id']}",
+        json={
+            "selectors": [
+                {"name": "link", "selector": "a.p", "type": "css", "attr": "data-href"},
+                {"name": "text", "selector": "a.p", "type": "css"},
+            ]
+        },
+    )
+    assert patched.status_code == 200
+    assert patched.json()["selectors"][0]["attr"] == "data-href"
+    assert "attr" not in patched.json()["selectors"][1]
+
+    lab_ok = client.post(
+        "/api/v1/lab/test",
+        json={
+            "job_id": job["id"],
+            "selectors": [{"name": "link", "selector": "a.p", "type": "css", "attr": "href"}],
+        },
+    )
+    assert lab_ok.status_code == 200
+    assert lab_ok.json()["fields"]["link"]["value"] == "/ok"
+
+    bad_prof = client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "bad-attr",
+            "selectors": [{"name": "x", "selector": "a.p", "attr": "href onclick=bad"}],
+        },
+    )
+    assert bad_prof.status_code == 422
+
+    bad_lab = client.post(
+        "/api/v1/lab/test",
+        json={
+            "job_id": job["id"],
+            "selectors": [{"name": "x", "selector": "a.p", "attr": "bad attr"}],
+        },
+    )
+    assert bad_lab.status_code == 422
+
+

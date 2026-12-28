@@ -1071,5 +1071,74 @@ async def test_runner_persists_fingerprint_updates_serially_in_main_process(
     assert saved["price"]["text"] == "$19.99"
 
 
+async def test_auto_mode_escalates_when_required_attr_is_missing_in_tier1(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="req-attr",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {
+                "name": "link",
+                "selector": "a.buy",
+                "type": "css",
+                "attr": "href",
+                "adaptive": False,
+                "required": True,
+            }
+        ],
+    )
+    job = store.create_job("https://example.com/attr-esc", mode="auto", profile_id=profile["id"])
+
+    tier1_html = (
+        "<html><body><h1>Product</h1>"
+        "<p>Enough visible content so js_shell does not fire on length alone.</p>"
+        '<a class="buy">Buy Now</a></body></html>'
+    )
+    tier2_html = '<html><body><h1>Product</h1><a class="buy" href="/checkout/42">Buy Now</a></body></html>'
+
+    async def fake_http(url: str, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "status_code": 200, "final_url": url, "html": tier1_html, "duration_ms": 10}
+
+    class _DynamicBrowserClient:
+        async def health(self) -> dict[str, Any]:
+            return {"status": "online"}
+
+        async def fetch(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "status_code": 200,
+                "final_url": kwargs["url"],
+                "html": tier2_html,
+                "duration_ms": 20,
+            }
+
+        async def cancel(self, job_id: str) -> bool:
+            return True
+
+    async def fake_validate(url: str, allow_private: bool, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_http)
+    monkeypatch.setattr(runner_module, "async_validate_and_pin_host", fake_validate)
+    runner = JobRunner(settings, store, artifacts, _DynamicBrowserClient(), proxy_url=None)
+    await runner._execute_job(job)
+
+    finished = store.get_job(job["id"])
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert finished["tier_used"] == "dynamic"
+    attempts = store.get_attempts(job["id"])
+    assert attempts[0]["escalation_reason"] == "required_selector_missing"
+    fields = store.get_extraction_results(job["id"])
+    assert fields["link"]["value"] == "/checkout/42"
+
+
+
 
 

@@ -33,6 +33,7 @@ from app.auth import (
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
 from app.parser import (
+    ATTR_NAME_RE,
     InvalidSelectorError,
     delete_fingerprints,
     extract_records_with_updates,
@@ -67,8 +68,21 @@ class SelectorSpec(BaseModel):
     name: str = Field(..., min_length=1, max_length=64)
     selector: str = Field(..., min_length=1, max_length=512)
     type: str = Field(default="css", pattern="^(css|xpath|text)$")
+    attr: str | None = Field(default=None, max_length=64)
     adaptive: bool = True
     required: bool = False
+
+    @field_validator("attr")
+    @classmethod
+    def _check_attr(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not ATTR_NAME_RE.match(cleaned):
+            raise ValueError(f"Invalid HTML attribute name: {value!r}")
+        return cleaned
 
 
 class ProfileCreateRequest(BaseModel):
@@ -481,7 +495,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             records, fp_updates = await asyncio.to_thread(
                 extract_records_with_updates,
                 html=html,
-                selectors=[s.model_dump() for s in body.selectors],
+                selectors=[s.model_dump(exclude_none=True) for s in body.selectors],
                 item_selector=body.item_selector,
                 item_selector_type=body.item_selector_type,
                 max_items=cfg.max_extract_items,
@@ -527,7 +541,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 name=body.name,
                 description=body.description,
                 target_url_pattern=body.target_url_pattern,
-                selectors=[s.model_dump() for s in body.selectors],
+                selectors=[s.model_dump(exclude_none=True) for s in body.selectors],
                 item_selector=body.item_selector,
                 item_selector_type=body.item_selector_type,
             )
@@ -557,7 +571,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         target_url_pattern = updates.get(
             "target_url_pattern", existing["target_url_pattern"]
         )
-        selectors = updates.get("selectors", existing["selectors"])
+        selectors = (
+            [s.model_dump(exclude_none=True) for s in body.selectors]
+            if body.selectors is not None
+            else existing["selectors"]
+        )
         item_selector = updates.get("item_selector", existing.get("item_selector"))
         item_selector_type = updates.get(
             "item_selector_type", existing.get("item_selector_type") or "css"

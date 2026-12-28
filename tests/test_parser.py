@@ -530,3 +530,98 @@ def test_delete_and_reap_orphan_fingerprints(tmp_path: Path):
     assert preview_fp.exists()
 
 
+def test_extract_records_css_attr_and_adaptive_relocation(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    selectors = [
+        {"name": "link", "selector": "a.prod-link", "type": "css", "attr": "href", "adaptive": True},
+        {"name": "img", "selector": "img.thumb", "type": "css", "attr": "src", "adaptive": True},
+        {"name": "pub", "selector": "time.published", "type": "css", "attr": "datetime", "adaptive": True},
+        {"name": "meta_price", "selector": "meta.price-meta", "type": "css", "attr": "content", "adaptive": True},
+    ]
+    original_html = """
+    <html><head>
+      <meta class="price-meta" property="og:price:amount" content="49.99" />
+    </head><body>
+      <div class="card">
+        <a class="prod-link" data-testid="p-link" href="/item/1">Widget One</a>
+        <img class="thumb" id="thumb-1" src="https://cdn.example.com/1.png" />
+        <time class="published" aria-label="posted" datetime="2026-12-28">Dec 28</time>
+      </div>
+    </body></html>
+    """
+    first = extract_fields(
+        html=original_html,
+        selectors=selectors,
+        profile_key="prof_attr",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert first["link"] == {"value": "/item/1", "match_mode": "direct", "similarity": 1.0}
+    assert first["img"]["value"] == "https://cdn.example.com/1.png"
+    assert first["pub"]["value"] == "2026-12-28"
+    assert first["meta_price"]["value"] == "49.99"
+
+    # Redesign renames classes; adaptive relocation must still extract attributes (including textless <meta>)
+    redesigned_html = """
+    <html><head>
+      <meta class="price-v2" property="og:price:amount" content="59.99" />
+    </head><body>
+      <div class="card">
+        <a class="link-v2" data-testid="p-link" href="/item/1-new">Widget One</a>
+        <img class="thumb-v2" id="thumb-1" src="https://cdn.example.com/1-new.png" />
+        <time class="pub-v2" aria-label="posted" datetime="2026-12-29">Dec 28</time>
+      </div>
+    </body></html>
+    """
+    second = extract_fields(
+        html=redesigned_html,
+        selectors=selectors,
+        profile_key="prof_attr",
+        adaptive_dir=adaptive_dir,
+        auto_save=False,
+    )
+    assert second["link"]["match_mode"] == "adaptive_relocated"
+    assert second["link"]["value"] == "/item/1-new"
+    assert second["img"]["match_mode"] == "adaptive_relocated"
+    assert second["img"]["value"] == "https://cdn.example.com/1-new.png"
+    assert second["meta_price"]["match_mode"] == "adaptive_relocated"
+    assert second["meta_price"]["value"] == "59.99"
+
+    # Repeating item_selector container extraction with attr
+    list_html = """
+    <html><body>
+      <div class="row"><a class="go" href="/a">A</a></div>
+      <div class="row"><a class="go" href="/b">B</a></div>
+    </body></html>
+    """
+    rows = extract_records(
+        html=list_html,
+        selectors=[{"name": "href", "selector": "a.go", "type": "css", "attr": "href"}],
+        item_selector=".row",
+        adaptive_dir=adaptive_dir,
+        profile_key="prof_attr_list",
+        auto_save=True,
+    )
+    assert [r["href"]["value"] for r in rows] == ["/a", "/b"]
+
+
+def test_extract_css_attr_missing_or_blank_marks_field_missing(tmp_path: Path):
+    adaptive_dir = tmp_path / "adaptive"
+    html = '<html><body><a class="item">No Href</a><a class="blank" href="   ">Blank</a></body></html>'
+    selectors = [
+        {"name": "missing_href", "selector": "a.item", "type": "css", "attr": "href", "adaptive": True},
+        {"name": "blank_href", "selector": "a.blank", "type": "css", "attr": "href", "adaptive": True},
+    ]
+    records, updates = parser_module.extract_records_with_updates(
+        html=html,
+        selectors=selectors,
+        profile_key="prof_missing_attr",
+        adaptive_dir=adaptive_dir,
+        auto_save=True,
+    )
+    assert records[0]["missing_href"] == {"value": None, "match_mode": "missing", "similarity": 0.0}
+    assert records[0]["blank_href"] == {"value": None, "match_mode": "missing", "similarity": 0.0}
+    assert updates == {}
+
+
+

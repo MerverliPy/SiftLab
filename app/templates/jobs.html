@@ -35,6 +35,8 @@
       <option value="{{ p.id }}">{{ p.name }}</option>
     {% endfor %}
   </select>
+  <input type="text" name="wait_for_selector" placeholder="Optional wait_for_selector (e.g. .price)"
+    class="min-w-[200px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
   <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-sm">
     Run Scrape
   </button>

@@ -756,4 +756,38 @@ def test_lab_test_returns_embedded_metadata(tmp_path: Path):
     assert body["metadata"]["json_ld"] == [{"@type": "Product", "sku": "SKU-1"}]
 
 
+def test_ui_create_job_persists_wait_for_selector(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+
+    async def fake_validate(url: str, allow_private: bool = False, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.main.async_validate_and_pin_host", fake_validate)
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    jobs_page = client.get("/jobs")
+    assert jobs_page.status_code == 200
+    assert 'name="wait_for_selector"' in jobs_page.text
+
+    resp = client.post(
+        "/ui/jobs",
+        data={
+            "url": "https://example.com/dynamic-price",
+            "mode": "dynamic",
+            "profile_id": "",
+            "wait_for_selector": " .product-price ",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    store = SqliteJobStore(cfg.db_path)
+    jobs = store.list_jobs(limit=5)
+    assert len(jobs) == 1
+    assert jobs[0]["wait_for_selector"] == ".product-price"
+
+
+
 

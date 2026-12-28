@@ -476,3 +476,51 @@ def test_interfaces_match_concrete_methods():
                 getattr(concrete, method_name)
             ), f"{protocol.__name__}.{method_name} signature drift"
 
+
+def test_ui_lab_lists_up_to_100_jobs_and_preserves_explicit_older_job_id(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+
+    jobs = [store.create_job(f"https://example.com/item/{i}", mode="http") for i in range(30)]
+    oldest_30 = jobs[0]
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    resp_30 = client.get("/lab")
+    assert resp_30.status_code == 200
+    assert oldest_30["id"] in resp_30.text
+
+    # Add 80 more (total 110 > 100); explicitly requesting oldest_30 keeps it selected in the picker
+    for i in range(30, 110):
+        store.create_job(f"https://example.com/item/{i}", mode="http")
+
+    resp_old = client.get(f"/lab?job_id={oldest_30['id']}")
+    assert resp_old.status_code == 200
+    assert f'value="{oldest_30["id"]}" selected' in resp_old.text
+
+
+def test_ui_lab_renders_profile_loader_with_safe_json_and_patch_support(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    job = store.create_job("https://example.com/product", mode="http")
+    store.create_profile(
+        name="prod</script><img src=x>",
+        description="",
+        target_url_pattern="https://example.com/product",
+        selectors=[{"name": "link", "selector": "a.buy", "type": "css", "attr": "href"}],
+    )
+
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get(f"/lab?job_id={job['id']}")
+    assert resp.status_code == 200
+    assert 'id="lab-profile-select"' in resp.text
+    assert "</script><img" not in resp.text
+    assert "'PATCH'" in resp.text or '"PATCH"' in resp.text
+    assert "auto_save: false" in resp.text
+    assert "auto_save: true" not in resp.text
+
+

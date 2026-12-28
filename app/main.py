@@ -56,6 +56,7 @@ LOGIN_RATE_LIMIT_MAX_BUCKETS = 1024
 CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
 PROFILE_NOT_FOUND_ERROR = "Profile not found"
 API_KEY_TOUCH_INTERVAL_S = 60.0
+LAB_JOB_PICKER_LIMIT = 100
 
 
 class JobCreateRequest(BaseModel):
@@ -662,6 +663,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         url: str = Form(...),
         mode: str = Form("auto"),
         profile_id: str = Form(""),
+        wait_for_selector: str = Form(""),
     ) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
@@ -694,7 +696,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             escaped = html_lib.escape(str(exc))
             return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {escaped}</div>", status_code=400)
         job = await asyncio.to_thread(
-            store.create_job, url=url, mode=mode, profile_id=profile_id or None
+            store.create_job,
+            url=url,
+            mode=mode,
+            profile_id=profile_id or None,
+            wait_for_selector=wait_for_selector.strip() or None,
         )
         return RedirectResponse(f"/jobs/{job['id']}", status_code=303)
 
@@ -743,7 +749,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
         jobs, profiles = await asyncio.gather(
-            asyncio.to_thread(store.list_jobs, limit=25),
+            asyncio.to_thread(store.list_jobs, limit=LAB_JOB_PICKER_LIMIT),
             asyncio.to_thread(store.list_profiles),
         )
         selected_job = (
@@ -751,6 +757,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             if job_id
             else (jobs[0] if jobs else None)
         )
+        if selected_job is not None and all(j["id"] != selected_job["id"] for j in jobs):
+            jobs = [selected_job, *jobs]
         return templates.TemplateResponse(
             request,
             "lab.html",

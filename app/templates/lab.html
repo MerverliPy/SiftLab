@@ -3,7 +3,7 @@
 {% block content %}
 <div class="bg-panel border border-line rounded-lg p-5 mb-5">
   <h1 class="text-lg font-semibold text-white mb-1">Adaptive Selector Lab</h1>
-  <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (flat fields or repeating rows via optional <code>item_selector</code>). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
+  <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (flat fields, optional CSS <code>attr</code> such as <code>href</code>/<code>content</code>, repeating rows via <code>item_selector</code>, plus embedded JSON-LD/OpenGraph metadata). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
 
   <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
     <label class="text-xs text-slate-300">Snapshot Job:</label>
@@ -17,6 +17,15 @@
   </form>
 
   {% if selected_job %}
+  <div class="flex flex-wrap gap-3 items-center mb-4">
+    <label for="lab-profile-select" class="text-xs text-slate-300">Load Profile:</label>
+    <select id="lab-profile-select" onchange="loadSelectedProfile()" class="min-w-[220px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs text-white">
+      <option value="">New profile...</option>
+      {% for p in profiles %}
+      <option value="{{ p.id }}">{{ p.name }}</option>
+      {% endfor %}
+    </select>
+  </div>
   <div class="grid md:grid-cols-2 gap-5">
     <div class="space-y-3">
       <div class="text-xs uppercase tracking-wider text-slate-400">Selectors JSON</div>
@@ -35,7 +44,7 @@
           Test on Snapshot
         </button>
         <input id="profile-name" placeholder="profile-name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
-        <button onclick="saveProfile()" class="px-4 py-2 rounded-md bg-card border border-line hover:border-accent text-xs text-white">
+        <button id="lab-save-profile-btn" onclick="saveProfile()" class="px-4 py-2 rounded-md bg-card border border-line hover:border-accent text-xs text-white">
           Save Profile
         </button>
       </div>
@@ -47,6 +56,26 @@
     </div>
   </div>
   <script>
+    const LAB_PROFILES = {{ profiles | tojson }};
+    let editingProfileId = '';
+
+    function loadSelectedProfile() {
+      const sel = document.getElementById('lab-profile-select');
+      const saveBtn = document.getElementById('lab-save-profile-btn');
+      const chosen = LAB_PROFILES.find(p => p.id === sel.value);
+      if (!chosen) {
+        editingProfileId = '';
+        saveBtn.textContent = 'Save Profile';
+        return;
+      }
+      editingProfileId = chosen.id;
+      document.getElementById('profile-name').value = chosen.name || '';
+      document.getElementById('lab-selectors').value = JSON.stringify(chosen.selectors || [], null, 2);
+      document.getElementById('lab-item-selector').value = chosen.item_selector || '';
+      document.getElementById('lab-item-selector-type').value = chosen.item_selector_type || 'css';
+      saveBtn.textContent = 'Update Profile';
+    }
+
     function renderItemsTable(data) {
       const container = document.getElementById('lab-items');
       container.innerHTML = '';
@@ -113,8 +142,12 @@
       const selectors = JSON.parse(document.getElementById('lab-selectors').value);
       const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
       const itemSelectorType = document.getElementById('lab-item-selector-type').value;
-      const res = await fetch('/api/v1/profiles', {
-        method: 'POST',
+      const endpoint = editingProfileId
+        ? '/api/v1/profiles/' + encodeURIComponent(editingProfileId)
+        : '/api/v1/profiles';
+      const method = editingProfileId ? 'PATCH' : 'POST';
+      const res = await fetch(endpoint, {
+        method,
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           name,

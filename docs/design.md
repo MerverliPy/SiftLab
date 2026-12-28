@@ -48,7 +48,7 @@ Cohesive with **the homelab** (`#0F172A` dark slate, crisp borders, high-contras
 ## 4. Navigation & Core Screens (`v0.1.0`)
 
 Top navigation bar (collapses cleanly on mobile):
-**`SiftLab`** | `Jobs` | `New Scrape` | `Selector Lab` | `Profiles` | `Settings` | `[Browser Worker: Online]` *(live pill)*
+**`SiftLab`** | `Jobs` | `Selector Lab` | `Profiles` | `Settings` | `[Browser Worker: Online]` *(live pill)*
 
 ### 4.1 Dashboard & Jobs Queue (`/` and `/jobs`)
 At-a-glance status bar + live-polling job table (HTMX polls every 2s only while jobs are `queued`/`running`).
@@ -76,12 +76,13 @@ Shows *what happened and why*, plus tabbed export viewers and one-click download
 - **Escalation Trace Timeline:**
   1. `Tier 1 (HTTP)` → `200 OK`, `1.8 KB`, `142 ms` — *Escalated: JS shell detected (`<div id="root">` with 14 visible chars)*
   2. `Tier 2 (Dynamic)` → `200 OK`, `84.2 KB`, `1,920 ms` — *Succeeded: DOM rendered cleanly*
-- **Output Tabs:**
-  - `Extracted Fields` (table with `Field`, `Value`, `Match Mode` badge: `Direct` / `Relocated` / `Missing`)
-  - `Markdown` (rendered preview + copy button)
-  - `JSON` (syntax-highlighted trace + fields)
-  - `CSV` (flat table + download)
-  - `Raw HTML` (source snapshot preview + download)
+- **Output Tabs** (client-side tabs using already-captured artifacts):
+  - `Markdown` (rendered preview + copy button) — `<script>`/`<style` stripped, LLM/RAG-ready
+  - `JSON` (syntax-highlighted trace + extracted fields)
+  - `CSV` (flat table + download) — single-record or multi-row when using `item_selector` profile
+  - `Raw HTML` (source snapshot preview + download, served with `Content-Sandbox` + `nosniff`)
+- **Copy** button copies the currently-selected artifact text to clipboard
+- **[Re-run]** and **[Cancel]** buttons (active jobs only)
 
 ### 4.3 Adaptive Selector Lab (`/lab`)
 Two-pane interactive workspace (stacks vertically on mobile) designed around **snapshot-first testing**:
@@ -92,7 +93,8 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 | Target URL: [ https://example.com/product     ] [Re-fetch URL] [Auto ▼] |
 | Snapshot: Captured 2m ago via Dynamic (84.2 KB)                         |
 +------------------------------------+------------------------------------+
-| Selectors (Single-Record v0.1.0)   | Live Extraction Preview            |
+| Selectors (Single-Record v0.1.0 /   | Live Extraction Preview           |
+| Repeating v0.2.0 with `item_selector`)                            |
 |                                    |                                    |
 | Field: title       [CSS ▼] [✓ Adp] | title     [Direct]                 |
 | [ h1.product-title               ] | "Pro Mechanical Keyboard"          |
@@ -107,15 +109,20 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 
 - **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` locally without triggering any outbound traffic.
 - **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, the field renders an amber **`Relocated`** badge with the similarity score so the user knows it *worked* and can optionally update the stored selector.
+- `item_selector` is now shipped in `v0.2.0`; the Lab tests against the captured snapshot by default and only re-fetches when explicitly asked.
 
 ### 4.4 Profiles (`/profiles`)
-- Simple list of saved **single-record** extraction profiles: name, URL hint, field count, last used, and actions (`Test in Lab`, `Edit`, `Run Scrape`, `Delete`).
-- Clear note in UI that multi-item repeating list profiles (`item_selector`) are coming in `v0.2.0`.
+- Saved **single-record** extraction profiles: name, URL hint, field count, last used, and actions (`Test in Lab`, `Edit`, `Run Scrape`, `Delete`).
+- Also supports **repeating list/container extraction** profiles via `item_selector` / `item_selector_type` / `row_index`, producing multi-row CSV/JSON outputs.
+- UI actions: `Edit` pre-fills the form for updating, `Delete` removes the profile.
+- Clear note that single-record profiles work with `item_selector=None`, and repeating profiles use `item_selector` with a CSS or XPath selector.
 
 ### 4.5 Settings & API Keys (`/settings`) — *Admin Session Only*
 - **API Keys panel:** Create key with name + checkboxes for `jobs:read`, `jobs:write`, `profiles:write`. Displays the full `sfl_...` token **once** in a copy modal; table shows prefix, scopes, last-used timestamp, and `[Revoke]`.
-- **System Health panel:** `app` version (matches GitHub Release tag), `browser-worker` status/RSS/active browsers/`max_browsers` (plus `429` backpressure counter), SQLite size, disk usage, and SSRF policy badge (`Private Networks: Blocked` / `Allowed`).
-- **Retention:** Configurable artifact cleanup age (e.g., default `30 days`).
+- **System Health panel:** `app` version (matches GitHub Release tag), `browser-worker` status/active browsers/`max_browsers` (plus `429` backpressure counter), SQLite size, disk usage, and SSRF policy badge (`Private Networks: Blocked` / `Allowed`).
+- **Retention:** Configurable artifact cleanup age (e.g., default `30 days` via `ARTIFACT_RETENTION_DAYS`); read-only `JOB_RETENTION_DAYS` setting for job queue pruning (`default=90`, `0` disables).
+- **Trusted Proxies:** Comma-separated list of trusted proxy IPs/CIDRs (e.g., `127.0.0.1,::1,testclient`) configured via `SIFTLAB_TRUSTED_PROXIES`. Forwarded header fields (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are only honored when the request peer matches a trusted proxy.
+- **SSRF Proxy Token:** Optional `INTERNAL_WORKER_TOKEN`-scoped token (`sfl_...`) for theconnect-time IP-pinning egress proxy; when set, `CONNECT` and `GET` requests require `Proxy-Authorization: Basic <b64(siftlab:<token>)` or receive `407 Proxy Authentication Required`.
 
 ---
 
@@ -168,7 +175,7 @@ Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data
 
 ---
 
-## 6. Future UX Preview: Optional Discord Bot (`v0.2.0`)
+## 6. Future UX Preview: Optional Discord Bot (`v0.3.0+`)
 
 Packaged as an optional Compose profile (`--profile discord`) that talks exclusively to `/api/v1/*`:
 - `/scrape url:<url> [mode:auto] [profile:<name>]` → posts a live-updating embed showing current tier & status.

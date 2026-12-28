@@ -134,7 +134,7 @@ All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-inte
 | Method & Path | Purpose | Payload / Response |
 | :--- | :--- | :--- |
 | `GET /internal/health` | Liveness & pool stats | `{ status, active_browsers, max_browsers, requests_served, rss_mb }` |
-| `POST /internal/fetch` | Execute Tier 2 or Tier 3 fetch (`429 Retry-After` if full) | Req: `{ job_id, url, tier: "dynamic"\|"stealth", wait_for_selector?, deadline_ms }` → Res: `{ ok, status_code, final_url, html, duration_ms, detected_challenge?, error? }` |
+| `POST /internal/fetch` | Execute Tier 2 or Tier 3 fetch (`429 Retry-After` if full) | Req: `{ job_id, url, tier: "dynamic"\|"stealth", wait_for_selector?, deadline_ms, max_response_bytes? }` → Res: `{ ok, status_code, final_url, html, duration_ms, error? }` |
 | `DELETE /internal/fetch/{job_id}` | Cancel active render (`os.killpg`) | `{ cancelled: bool, job_id }` |
 
 ---
@@ -149,17 +149,17 @@ All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-inte
 │       ├── raw.html        # Captured snapshot (used by Selector Lab re-parse)
 │       ├── content.md      # Clean LLM-ready Markdown
 │       ├── result.json     # Metadata + escalation trace + extracted fields
-│       └── result.csv      # Flattened single-record fields (when profile used)
+│       └── result.csv      # Flattened single-record or multi-row fields (when profile used)
 └── adaptive/               # Local atomic JSON adaptive element fingerprint store (app/parser.py)
 ```
 
-### Core SQLite Tables (`v0.1.0`)
+### Core SQLite Tables (`v0.1.0` – `v0.2.4+`)
 | Table | Key Columns |
 | :--- | :--- |
-| `jobs` | `id`, `url`, `mode` (`auto`/`http`/`dynamic`/`stealth`), `profile_id` (nullable), `status` (`queued`/`running`/`completed`/`blocked`/`failed`/`cancelled`), `locked_by`, `lease_expires_at`, `attempt`, `max_attempts`, `run_after`, `cancel_requested`, `tier_used`, `http_status`, `error_summary`, `created_at`, `started_at`, `finished_at` |
+| `jobs` | `id`, `url`, `mode` (`auto`/`http`/`dynamic`/`stealth`), `profile_id` (nullable), `status` (`queued`/`running`/`completed`/`blocked`/`failed`/`cancelled`), `locked_by`, `lease_expires_at`, `attempt`, `max_attempts`, `run_after`, `cancel_requested`, `tier_used`, `http_status`, `duration_ms`, `error_summary`, `created_at`, `started_at`, `finished_at`, `parent_job_id`, `created_by_key_id` |
 | `job_attempts` | `id`, `job_id`, `attempt_num`, `tier`, `status_code`, `duration_ms`, `bytes`, `escalation_reason`, `outcome`, `created_at` |
-| `profiles` | `id`, `name`, `description`, `target_url_pattern`, `selectors_json` (flat named field list: `name`, `selector`, `type` css/xpath/text, `adaptive` bool, `required` bool), `updated_at` |
-| `extraction_results` | `id`, `job_id`, `profile_id`, `field_name`, `value`, `match_mode` (`direct`/`adaptive_relocated`/`missing`), `similarity` |
+| `profiles` | `id`, `name`, `description`, `target_url_pattern`, `selectors_json`, `item_selector` (nullable), `item_selector_type` (default `css`), `updated_at` |
+| `extraction_results` | `id`, `job_id`, `profile_id`, `field_name`, `value`, `match_mode` (`direct`/`adaptive_relocated`/`missing`), `similarity`, `row_index` (default `0`) |
 | `api_keys` | `id`, `name`, `key_prefix` (`sfl_...`), `key_hash` (SHA-256), `scopes` (`jobs:read`, `jobs:write`, `profiles:write`), `last_used_at`, `revoked_at`, `created_at` |
 | `settings` | `key`, `value`, `updated_at` (non-secret runtime preferences such as retention days and default timeouts) |
 
@@ -193,6 +193,27 @@ Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, 
 - `INTERNAL_WORKER_TOKEN` and `SIFTLAB_ADMIN_PASSWORD` are never logged or returned by any API endpoint.
 
 ---
+
+
+### 7.4 SSRF Proxy Token (`407`) & Trusted Proxies
+
+- **`SSRF_PROXY_TOKEN`** (`INTERNAL_WORKER_TOKEN`-scoped): When set, the connect-time IP-pinning egress proxy validates `Proxy-Authorization: Basic <b64(siftlab:<token>)>` on every CONNECT/GET request. Failure returns `407 Proxy Authentication Required` with `Proxy-Authenticate: Basic realm="siftlab-proxy"`, releases connection slots without leaking, and never forwards `Proxy-*` headers upstream. Set via `SSRF_PROXY_TOKEN` env var; blank/placeholder defaults to `None`.
+- **`SIFTLAB_TRUSTED_PROXIES`**: Comma-separated list of trusted proxy IPs, CIDRs, or `"*"`. When `request.client.host` matches a trusted proxy, forwarded header fields (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are honored for login rate-limiting, cookie `Secure` flag, and CSRF origin checks. Default: `("127.0.0.1", "::1")` (parsed from `SIFTLAB_TRUSTED_PROXIES` env var). Untrusted peers have all forwarded headers ignored.
+- **`X-SiftLab-SSRF-Blocked`**: Response header `X-SiftLab-SSRF-Blocked: 1` added to `403` replies when the SSRF proxy blocks a request (e.g., loopback, RFC1918, link-local, Tailscale CGNAT). This header is also checked in `_fetch_tier1_http()` to mark jobs `status="blocked"` with `escalation_reason="ssrf_blocked"` without escalating to stealth tier.
+- **`407 Proxy Authentication Required`**: Returned by the SSRF egress proxy when `SSRF_PROXY_TOKEN` is set and valid `Proxy-Authorization` header is missing or wrong. Returns `407` with `Proxy-Authenticate: Basic realm="siftlab-proxy"` and does NOT increment active connection slots.
+
+### 7.5 Self-Hosted `/static` Assets
+
+- `/static/siftlab.css` and `/static/htmx.min.js` are self-hosted via FastAPI `StaticFiles` at `/static`, eliminating CDN dependencies.
+- `base.html` and `login.html` reference `/static/siftlab.css` and `/static/htmx.min.js` instead of `cdn.tailwindcss.com` / `unpkg.com`.
+- CSS defines dark-slate tokens: `canvas` (`#0B1120`), `panel` (`#111827`), `card` (`#1E293B`), `line` (`#334155`), `accent` (`#38BDF8`).
+- All utility classes used across the 7 templates are covered.
+
+### 7.6 `--factory` Startup
+
+- Both `app/Dockerfile` and `browser_worker/Dockerfile` use `uvicorn ... --factory` to launch the app via `app.main:create_app` and `browser_worker.server:create_worker_app` factory functions.
+- This enables lazy app initialization (no module-level `app = create_app()`), avoids import-side effects at startup, and supports zero-downtime restarts.
+- The `--factory` flag is required for the lazy ASGI pattern described in Task 4.
 
 ## 8. Release & CI/CD Pipeline
 

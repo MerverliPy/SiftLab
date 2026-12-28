@@ -2,6 +2,55 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.2.5] - 2026-12-28
+
+### Added
+- **Tabbed Job Detail exports:** Markdown, JSON, CSV, and Raw HTML tabs with Copy button on `/jobs/{id}`.
+- **`item_selector` shipping:** Profiles and Selector Lab support `item_selector`/`item_selector_type` for repeating list/container extraction; multi-row `result.csv` and JSON with `row_index`.
+- **`SIFTLAB_TRUSTED_PROXIES`:** Comma-separated list of trusted proxy IPs/CIDRs honored for forwarded headers, login rate-limiting, and cookie `Secure` flag.
+- **`SSRF_PROXY_TOKEN` and `407` Proxy Auth:** Optional token for connect-time IP-pinning egress proxy; missing/wrong `Proxy-Authorization` returns `407 Proxy Authentication Required` with `Proxy-Authenticate` header; `X-SiftLab-SSRF-Blocked: 1` on blocked 403s.
+- **`JOB_RETENTION_DAYS`:** `default=90` read-only setting for DB job-queue pruning (`sweep_expired_jobs()`); `0` disables; separate from `ARTIFACT_RETENTION_DAYS`.
+- **Self-hosted `/static` assets:** `/static/siftlab.css` and `/static/htmx.min.js` served from app container, no external CDNs.
+- **`--factory` startup:** Both `app/Dockerfile` and `browser_worker/Dockerfile` use `uvicorn --factory` with lazy `create_app()` / `create_worker_app()` factory functions.
+- **Tabbed Selector Lab:** Snapshot-first testing with `item_selector` support; `Test on Snapshot` parses saved `raw.html` locally.
+- **Profile Edit/Delete:** Full edit and delete workflow in UI and API (`PATCH /api/v1/profiles/{id}`, `DELETE /api/v1/profiles/{id}`).
+
+### Fixed
+- **`detected_challenge?` removed** from `/internal/fetch` response contract (replaced by `error?`).
+- **Forwarded header spoofing** mitigated by `SIFTLAB_TRUSTED_PROXIES` gating.
+- **Login failure bucket eviction** bounded at `LOGIN_RATE_LIMIT_MAX_BUCKETS=1024`.
+- **Artifact retention sweep** now runs daily via `asyncio.to_thread()` in `JobRunner._loop()`.
+- **SSRF proxy** `407` auth validates `Proxy-Authorization` before upstream connect; no slot leakage on rejection.
+- **Disk circuit breaker** `507 Insufficient Storage` with `MIN_FREE_DISK_BYTES` check before job creation.
+- **`uvicorn --factory`** used in both Dockerfiles for lazy ASGI initialization.
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations (idempotent `_migrate_v020()` adds missing columns).
+- Ensure `.env` sets real secrets for `SIFTLAB_ADMIN_PASSWORD`, `SIFTLAB_SESSION_SECRET`, and `INTERNAL_WORKER_TOKEN` (placeholders and dev defaults are now rejected on container startup with `SIFTLAB_STRICT_SECRETS=true`).
+- If upgrading from pre-v0.2.5, the `JOB_RETENTION_DAYS` env var is now respected (default `90`). Set `JOB_RETENTION_DAYS=0` to disable DB pruning.
+- Update `SIFTLAB_TRUSTED_PROXIES` if fronting with `tailscale serve` or a reverse proxy; otherwise default `127.0.0.1,::1` is fine.
+- New optional env vars documented in `.env.example`: `SIFTLAB_TRUSTED_PROXIES`, `SSRF_PROXY_TOKEN`, `JOB_RETENTION_DAYS`.
+
+## [0.2.4] - 2026-12-27
+
+### Security
+- **Sandboxed HTML Artifact Delivery (`app/main.py`):** Serve `html` artifacts as `text/plain; charset=utf-8` with `Content-Disposition: attachment; filename="raw.html"`, `Content-Security-Policy: sandbox`, and `X-Content-Type-Options: nosniff` (with `nosniff` across all artifact downloads) to prevent stored XSS in the application origin.
+- **Fingerprint Path Traversal Defense & Atomic Writes (`app/parser.py`, `app/main.py`):** Strictly validate `profile_key` against `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, reject `..` and paths escaping `adaptive_dir`, and write fingerprint JSON atomically (`mkstemp` + `os.replace`).
+- **UI XSS, Mode Validation & Query Clamping (`app/main.py`, `app/templates/lab.html`):** HTML-escape `SSRFBlockedError` in `POST /ui/jobs`, validate `mode`, JSON-encode `selected_job` values inside `lab.html` scripts, reject `limit < 1` on `GET /api/v1/jobs`, validate `profile_id` on job submission (`404`), and restrict `POST /api/v1/profiles` `409` handling to `sqlite3.IntegrityError`.
+- **Auth, Secret & Container Hardening (`app/config.py`, `app/main.py`, `browser_worker/server.py`, Dockerfiles):** Reject `.env.example` `change-me-*` placeholder secrets unconditionally and `dev-*` defaults when `SIFTLAB_STRICT_SECRETS=true` (enabled in both Dockerfiles); set `Secure` on session cookies over HTTPS / `X-Forwarded-Proto: https` / `SIFTLAB_COOKIE_SECURE=true`; add sliding-window login failure throttling (`429`) and same-origin CSRF checks on cookie-authenticated unsafe requests; run both containers as non-root `USER siftlab`.
+- **SSRF Destination Port Allowlist & CSV Formula Neutralization (`app/ssrf_proxy.py`, `app/parser.py`):** Enforce default `{80, 443, 8080, 8443}` port allowlist when `allow_private=False` (configurable via `SSRF_PROXY_ALLOWED_PORTS`) and prefix leading `=`, `+`, `-`, `@`, `	`, `` CSV cells with `'`.
+
+### Fixed
+- **Lease Renewal, Ownership Guards & Authoritative Cancellation (`app/store.py`, `app/runner.py`):** Added `renew_lease()` + background lease-renewal heartbeat, ownership-guarded `finish_job()` / `requeue_job()`, max-attempt cap on busy-worker requeues, post-fetch and pre-finalize cancellation checks, and a top-level exception handler in `JobRunner._execute_job()` plus clean `InvalidSelectorError` (`422` in Selector Lab).
+- **Escalation & Validation Polish (`app/escalation.py`, `app/runner.py`, `app/parser.py`):** Treat empty/whitespace-only HTML as `js_shell_detected`, mark explicit-mode challenges as `blocked`, and include `missing_required_fields` in `result.json`.
+- **Browser Response Cap, Health Status Bug & Non-Blocking I/O (`browser_worker/`, `app/browser_client.py`, `app/artifacts.py`, `app/main.py`, `app/runner.py`):** Enforce `MAX_BROWSER_RESPONSE_BYTES` (default 10 MiB) in both child script and parent stdout reader; preserve `"status": "online"` in `HttpBrowserClient.health()` so the UI worker pill renders green; add seek-based `FileArtifactStore.read_slice()` and offload artifact reads, `/api/v1/lab/test`, and daily retention sweeps via `asyncio.to_thread()`.
+- **UI Controls, Release Gate, Soak Script & Docs:** Added Cancel/Re-run buttons (`job_detail.html`), Edit/Delete profile actions (`profiles.html`), inline one-time API-key copy banner + Revoke buttons (`settings.html`), `test` job gating in `.github/workflows/release.yml`, end-to-end latency + non-completed failure exit in `scripts/soak_check.py`, `scrapling<1.0.0` upper bound, and reconciled `README.md`, `docs/architecture.md`, `docs/design.md`, and `.env.example`.
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations.
+- **Non-native container migration:** If upgrading an existing root-owned `/data` Docker volume, run once before restarting:
+  `docker compose run --rm --user root siftlab-app chown -R siftlab:siftlab /data`
+- Ensure `.env` sets real secrets for `SIFTLAB_ADMIN_PASSWORD`, `SIFTLAB_SESSION_SECRET`, and `INTERNAL_WORKER_TOKEN` (placeholders and dev defaults are now rejected on container startup).
 ## [0.2.4] - 2026-12-27
 
 ### Security

@@ -17,5 +17,5 @@
 - **Skills to use:** `tdd` and `code-review` (plus `diagnosing-bugs` if an unexpected failure occurs). Do not reference uninstalled skills.
 - **Strict TDD:** Write failing tests first -> verify RED -> write minimal implementation -> verify targeted tests and full `timeout 45 .venv/bin/pytest -q` GREEN.
 - **Scoped `code-review` diffs:** Pass code-only diffs (e.g., `git diff -- app/ tests/ mcp_server/`) to Standards/Spec review subagents to keep cache-read token usage low.
-- **Completion:** Check off the phase in `docs/superpowers/plans/2026-12-24-siftlab-v0.2.0.md`, commit with a conventional message, and push to `origin/main`.
+- **Completion:** Check off the phase in the active plan in `docs/superpowers/plans/`; commit with a conventional message, and push to `origin/main`.
 - **Secrets:** Never commit `.env`, API keys (`sfl_...`), passwords, or Tailscale tokens.

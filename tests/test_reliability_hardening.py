@@ -322,13 +322,23 @@ async def test_runner_loop_offloads_retention_sweep_to_thread(tmp_path: Path, mo
     artifacts = FileArtifactStore(settings.artifacts_dir)
     runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
 
+    # Simulate freshly booted host (e.g. ephemeral CI VM with uptime < 86400s).
+    real_monotonic = runner_module.time.monotonic
+    t0 = real_monotonic()
+    monkeypatch.setattr(
+        runner_module.time,
+        "monotonic",
+        lambda: 42.0 + (real_monotonic() - t0),
+    )
+
+    loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
     swept = asyncio.Event()
     sweep_threads: list[int] = []
 
     def fake_sweep(retention_days: int) -> int:
         sweep_threads.append(threading.get_ident())
-        swept.set()
+        loop.call_soon_threadsafe(swept.set)
         return 0
 
     monkeypatch.setattr(artifacts, "sweep_expired", fake_sweep)

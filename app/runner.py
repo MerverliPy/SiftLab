@@ -205,7 +205,7 @@ class JobRunner:
         self._http_sem = asyncio.Semaphore(settings.http_concurrency)
         self._browser_sem = asyncio.Semaphore(settings.browser_concurrency)
         self._pool: ProcessPoolExecutor | None = None
-        self._last_sweep = 0.0
+        self._last_sweep: float | None = None
         self._lease_renew_interval_s = max(5.0, settings.lease_duration_s / 3.0)
 
     async def start(self) -> None:
@@ -235,7 +235,7 @@ class JobRunner:
             try:
                 self.store.reclaim_expired_leases()
                 now = time.monotonic()
-                if now - self._last_sweep > 86400:
+                if self._last_sweep is None or (now - self._last_sweep) > 86400:
                     await asyncio.to_thread(
                         self.artifacts.sweep_expired,
                         self.settings.artifact_retention_days,

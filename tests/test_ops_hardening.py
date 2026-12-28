@@ -380,3 +380,31 @@ def test_job_detail_ui_renders_tabbed_markdown_json_csv_and_escaped_raw_html(tmp
     assert "<script>alert(" not in text
     assert "Copy" in text
 
+
+def test_app_requirements_do_not_include_unused_scrapling_and_lockfile_exists():
+    root = Path(__file__).resolve().parent.parent
+    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
+    assert "scrapling" not in requirements
+
+    for py_file in (root / "app").rglob("*.py"):
+        source = py_file.read_text(encoding="utf-8")
+        for line in source.splitlines():
+            if "scrapling" in line and "import" in line:
+                raise AssertionError(f"unexpected scrapling import in {py_file}: {line}")
+
+    lock_path = root / "requirements.lock"
+    assert lock_path.exists()
+    lock_lines = [
+        line.strip()
+        for line in lock_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lock_lines
+    for line in lock_lines:
+        assert "==" in line, f"unpinned requirement in requirements.lock: {line}"
+        assert ">=" not in line and "<" not in line, f"range requirement in requirements.lock: {line}"
+
+    dockerfile = (root / "app" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY requirements.lock ." in dockerfile
+    assert "pip install --no-deps -r requirements.lock" in dockerfile
+

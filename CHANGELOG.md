@@ -2,6 +2,24 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.3.0] - 2026-12-28
+
+### Added
+- **Adaptive CSS Attribute Extraction (`SelectorSpec.attr`):** Optional `attr` field (`href`, `src`, `content`, `datetime`, etc., validated against `ATTR_NAME_RE`) extracts HTML attributes on both single-record and repeating `item_selector` profiles while preserving `can_fp=True` adaptive relocation (including textless `<meta>`/`<input>` elements via `name`/`property`/`itemprop` similarity scoring). Missing or blank attributes classify as `missing` and trigger `required_selector_missing` auto-escalation.
+- **Byte-Capped Embedded Metadata Extraction (`app/parser.py`, `app/runner.py`, `app/main.py`):** Extracts all valid `<script type="application/ld+json">` blocks (capped at `20` blocks, `64 KiB`/block, `256 KiB`/page), OpenGraph/Twitter `<meta>` tags (capped at `64`), and `<link rel="canonical">` into `"metadata"` on `result.json` (when non-empty) and `POST /api/v1/lab/test` responses. Explicitly excludes unbounded `__NEXT_DATA__` hydration blobs.
+- **Zero-New-Route MCP Parity (`mcp_server/server.py`):** Added `siftlab_lab_test`, `siftlab_list_jobs`, and `siftlab_cancel_job` tools (9 tools total), exposed `attr` in `SELECTOR_SCHEMA`, and added configurable `preview_max_bytes` (`0..32768`, default `4096`) on `siftlab_scrape`.
+- **Selector Lab & `/ui/jobs` Authoring Upgrades:** Wired existing-profile load/edit (`PATCH /api/v1/profiles/{id}`) into Selector Lab, raised the Lab snapshot picker limit from `25` to `100` (preserving explicit older `?job_id=`), and exposed optional `wait_for_selector` on `/ui/jobs`.
+
+### Fixed
+- **Full `JobRunner` Async SQLite Offload (`app/runner.py`):** Offloaded all remaining synchronous `self.store.*` calls (`reclaim_expired_leases`, `claim_next_job`, `get_profile`, `get_job`, `record_attempt`, `requeue_job`, `save_extraction_records`, `finish_job`) via `asyncio.to_thread()` so SQLite WAL/busy-timeout activity cannot stall FastAPI or the co-located `SSRFEgressProxy`.
+- **Completed-Only Adaptive `auto_save` & Serialized Persistence (`app/parser.py`, `app/runner.py`, `app/main.py`):** Gated adaptive fingerprint updates strictly to `status == "completed"` so blocked WAF/challenge HTML cannot poison fingerprints; moved fingerprint disk writes out of `ProcessPoolExecutor` workers into a cross-platform `asyncio.Lock`-serialized main-process writer (`extract_records_with_updates` + `merge_and_save_fingerprints`) shared with `/api/v1/lab/test`.
+- **`/api/v1/lab/test` Scope Gate & Lab Pollution Fix (`app/main.py`, `app/templates/lab.html`):** Enforced `profiles:write` for API keys sending `auto_save=True` to `POST /api/v1/lab/test` (preserving admin session cookies and `jobs:write` for `auto_save=False`), and changed `lab.html` preview clicks to `auto_save: false`.
+- **Adaptive Fingerprint Cleanup & Orphan Reaping (`app/parser.py`, `app/main.py`, `app/runner.py`):** `DELETE /api/v1/profiles/{id}` now deletes `/data/adaptive/<profile_id>.json`, and the runner retention sweep automatically reaps orphaned `prof_*.json` files.
+
+### Upgrade / Deploy Notes
+- Zero SQLite schema migrations and zero new runtime dependencies; rollback to `v0.2.5` requires only re-pinning `SIFTLAB_VERSION=v0.2.5` and running `docker compose up -d`.
+- On startup, the first runner retention sweep automatically deletes any orphaned `/data/adaptive/prof_*.json` files left behind by previously deleted profiles.
+
 ## [0.2.5] - 2026-12-28
 
 ### Added

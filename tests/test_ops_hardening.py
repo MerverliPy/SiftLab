@@ -415,7 +415,7 @@ def test_app_requirements_do_not_include_unused_scrapling_and_lockfile_exists():
 
 def test_package_versions_are_aligned():
     assert app.__version__ == browser_worker.__version__ == mcp_server_server.SERVER_VERSION
-    assert app.__version__ == "0.2.5"
+    assert app.__version__ == "0.3.0"
 
 
 def test_interfaces_match_concrete_methods():

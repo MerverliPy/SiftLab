@@ -1,7 +1,7 @@
 # SiftLab — Technical Architecture
 
-> **Status:** Current architecture reference (reconciled with `v0.2.4` hardening)  
-> **Companion docs:** [Product & UX Design](design.md) · [Brainstorming Spec](superpowers/specs/2026-12-24-siftlab-design.md) · [v0.1.0 Plan](superpowers/plans/2026-12-24-siftlab-v0.1.0.md)
+> **Status:** Current architecture reference (reconciled with `v0.3.0`)  
+> **Companion docs:** [Product & UX Design](design.md) · [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md) · [v0.3.0 Plan](superpowers/plans/2026-12-28-siftlab-v0.3.0.md)
 
 ---
 
@@ -69,11 +69,11 @@ SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host R
   - **REST API Router (`/api/v1/*`):** Full programmatic access for job creation, status/trace inspection, profile management, and artifact downloads.
   - **Auth Middleware:** Session cookie for admin UI (`SIFTLAB_ADMIN_PASSWORD`) + SHA-256 hashed Bearer API keys (`sfl_...`) for API clients.
   - **Narrow Adapter Interfaces:** `JobStore`, `BrowserClient`, and `ArtifactStore` protocols keep business logic decoupled so `v0.3.0`'s optional Postgres/Redis profile stays additive.
-  - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), lease renewal heartbeats, ownership-guarded completion, bounded busy-worker requeue, timeouts, and authoritative cancellation flags.
-  - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound BeautifulSoup/lxml matching, local adaptive relocation (`app/parser.py`), and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling.
+  - **Background Worker Loop:** In-process `asyncio` dispatcher polling the lease-based SQLite `jobs` table (`BEGIN IMMEDIATE`, `busy_timeout=5000`, `wal_autocheckpoint=1000`) with every `SqliteJobStore` call offloaded via `asyncio.to_thread()`, bounded semaphores (`HTTP_CONCURRENCY=8`, `BROWSER_CONCURRENCY=2`), lease renewal heartbeats, ownership-guarded completion, bounded busy-worker requeue, timeouts, and authoritative cancellation flags.
+  - **Bounded `ProcessPoolExecutor`:** Offloads CPU-bound BeautifulSoup/lxml matching, adaptive attribute (`SelectorSpec.attr`) & byte-capped JSON-LD/OpenGraph metadata extraction (`app/parser.py`), and HTML→Markdown conversion so Python GIL contention cannot starve `/health` or HTMX polling. Worker processes return adaptive fingerprint deltas without touching disk; the main process merges and persists them atomically only for `completed` jobs under a shared `asyncio.Lock` (also shared with `/api/v1/lab/test` and profile deletion).
   - **Smart Escalation Router:** Orchestrates Tier 1 (`http`) → Tier 2 (`dynamic`) → Tier 3 (`stealth`) fallback logic and persists an attempt-by-attempt trace.
   - **Tier 1 HTTP Fetcher:** Async `httpx` client with browser-like headers and streaming `MAX_HTTP_RESPONSE_BYTES` enforcement running through the connect-time IP-pinning SSRF egress proxy.
-  - **Artifact Retention Sweep:** Daily background sweep (offloaded via `asyncio.to_thread`) deleting expired `/data/artifacts/<job_id>/` directories past configured retention days.
+  - **Artifact, Job & Adaptive Retention Sweep:** Daily background sweep (offloaded via `asyncio.to_thread`) deleting expired `/data/artifacts/<job_id>/` directories, pruning terminal DB jobs past `JOB_RETENTION_DAYS`, and reaping orphaned `/data/adaptive/prof_*.json` files.
 
 ### 3.2 `siftlab-browser` Container (`browser-worker`)
 - **Runtime:** Python 3.12+, FastAPI (internal only), `scrapling[fetchers]` + Playwright Chromium, **`init: true` (`tini`)** for PID 1 zombie reaping.
@@ -171,8 +171,8 @@ All endpoints live strictly on `http://browser-worker:8001` inside `siftlab-inte
 - **Web UI Admin Session:** Single password configured via `SIFTLAB_ADMIN_PASSWORD` in `.env`, issued as an `HttpOnly`, `SameSite=Lax` signed cookie. Only the admin session can create/revoke API keys or edit settings.
 - **API Keys (`sfl_<random>`):** Shown once on creation, stored solely as SHA-256 hashes. Three scopes:
   - `jobs:read` — list/inspect jobs, attempts, and download artifacts.
-  - `jobs:write` — create/cancel jobs and run Selector Lab snapshot/re-fetch tests.
-  - `profiles:write` — create, update, and delete extraction profiles.
+  - `jobs:write` — create/cancel jobs and run Selector Lab snapshot/re-fetch tests (`auto_save=False`).
+  - `profiles:write` — create, update, and delete extraction profiles, and persist adaptive fingerprints via `POST /api/v1/lab/test` (`auto_save=True`).
 
 > **Atomic artifacts:** All files under `/data/artifacts/<job_id>/` are written to a temp file and atomically moved into place via `os.replace` (never stored as SQLite BLOBs). Exports use short-lived read queries so `-wal` checkpoints are never pinned.
 
@@ -230,14 +230,12 @@ Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, 
 
 ## 9. Implemented vs. Planned Evolution
 
-- **Implemented (`v0.2.0` – `v0.2.4`):**
-  - **Repeating list/container extraction** (`item_selector` producing multiple JSON objects / CSV rows per page).
-  - Stateless **`stdio` MCP adapter** (`mcp_server/server.py`, connecting OpenCode on `dev-host` to `/api/v1/*`).
-  - Bounded SSRF proxy caps + port allowlist, `/data` disk circuit breaker, `/api/v1/stats` telemetry, lease renewal/ownership guards, authoritative cancellation, and browser response size caps.
-- **Planned (`v0.3.0+`):**
-  - Optional **`discord-bot` Compose profile** calling `/api/v1/*` with a scoped API key.
-  - **Spider engine** with sitemap discovery, domain rate limiting, and pause/resume checkpoints.
-  - Cron **scheduler** for recurring jobs.
-  - DOM/content **change diffing + webhook alerts**.
-  - Bring-your-own **proxy pool manager** (health checks & rotation).
-  - Optional **Postgres + Redis** Compose profile for multi-node workers.
+- **Implemented (`v0.2.0` – `v0.3.0`):**
+  - **Repeating list/container extraction** (`item_selector`) and **adaptive CSS attribute extraction** (`SelectorSpec.attr`, e.g. `href`/`src`/`content`/`datetime`).
+  - **Byte-capped embedded metadata extraction** (all valid JSON-LD blocks, OpenGraph/Twitter tags, and canonical URL in `result.json` and `/api/v1/lab/test`, excluding `__NEXT_DATA__`).
+  - Stateless **`stdio` MCP adapter** (`mcp_server/server.py`, 9 tools including `siftlab_lab_test`, `siftlab_list_jobs`, `siftlab_cancel_job`, and configurable `preview_max_bytes`).
+  - Full async SQLite offloading in `JobRunner`, completed-only serialized adaptive fingerprint persistence, automatic orphan reaping, `profiles:write` gating on `lab/test` `auto_save=True`, bounded SSRF proxy (`407` auth + port allowlist + caps), `/data` disk circuit breaker, `GET /api/v1/stats` telemetry, and self-hosted static UI assets.
+- **Deferred (`v0.3.1+`, evidence-gated per [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md)):**
+  - **Pull-Only Watches + Structured Diffing** (gated on recurring monitoring demand).
+  - **`max_age_s` freshness caching + async bounded batching** on `jobs.parent_job_id` (gated on multi-URL agent demand).
+  - **Opt-in `target_url_pattern` auto-routing** and `/jobs` search/pagination (gated on profile count & job volume).

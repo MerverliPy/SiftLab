@@ -107,9 +107,9 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 +------------------------------------+------------------------------------+
 ```
 
-- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` locally without triggering any outbound traffic.
+- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` locally without triggering any outbound traffic (`auto_save: false` by default).
 - **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, the field renders an amber **`Relocated`** badge with the similarity score so the user knows it *worked* and can optionally update the stored selector.
-- `item_selector` is now shipped in `v0.2.0`; the Lab tests against the captured snapshot by default and only re-fetches when explicitly asked.
+- **Attribute extraction, embedded metadata & profile editing (`v0.3.0`):** Selectors support optional `"attr"` (e.g. `"href"`, `"src"`, `"content"`, `"datetime"`) with adaptive relocation preserved; `/api/v1/lab/test` and `result.json` include byte-capped JSON-LD + OpenGraph/canonical `"metadata"`; and Selector Lab lets you load and `PATCH` existing profiles directly while listing up to `100` recent snapshots (plus any explicit `?job_id=`). `/ui/jobs` also exposes optional `wait_for_selector`.
 
 ### 4.4 Profiles (`/profiles`)
 - Saved **single-record** extraction profiles: name, URL hint, field count, last used, and actions (`Test in Lab`, `Edit`, `Run Scrape`, `Delete`).
@@ -162,6 +162,12 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
     "title": { "value": "Pro Mechanical Keyboard", "match_mode": "direct", "similarity": 1.0 },
     "price": { "value": "$129.00", "match_mode": "adaptive_relocated", "similarity": 0.89 }
   },
+  "metadata": {
+    "json_ld": [{ "@type": "Product", "name": "Pro Mechanical Keyboard" }],
+    "open_graph": { "og:title": "Pro Mechanical Keyboard" },
+    "canonical_url": "https://example.com/product",
+    "truncated": false
+  },
   "markdown_path": "/api/v1/jobs/job_01J.../artifacts/markdown",
   "html_path": "/api/v1/jobs/job_01J.../artifacts/html"
 }
@@ -175,9 +181,9 @@ Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data
 
 ---
 
-## 6. Future UX Preview: Optional Discord Bot (`v0.3.0+`)
+## 6. Future UX Preview: Deferred `v0.3.1+` Candidates
 
-Packaged as an optional Compose profile (`--profile discord`) that talks exclusively to `/api/v1/*`:
-- `/scrape url:<url> [mode:auto] [profile:<name>]` → posts a live-updating embed showing current tier & status.
-- Completion embed includes summary fields, tier badge, small Markdown/JSON attachment (under Discord upload limits), and a deep link to `https://<host>/jobs/<id>` for full Selector Lab inspection and large files.
-- Restricted by `DISCORD_ALLOWED_GUILD_IDS` / `DISCORD_ALLOWED_ROLE_IDS`.
+Future capabilities are gated by live `GET /api/v1/stats` telemetry and real-world dogfooding (see [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md)):
+- **Pull-Only Watches + Structured Diffing (`/changes` inbox)** if passive recurring monitoring proves to be the dominant workload.
+- **Freshness Caching (`max_age_s`) + Bounded Batching (`parent_job_id`)** if multi-URL agent sessions prove dominant.
+- Out-of-tree thin chat clients (e.g., Discord) remain external consumers of `/api/v1/*` rather than a core Compose profile.

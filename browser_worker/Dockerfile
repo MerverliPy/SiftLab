@@ -26,4 +26,4 @@ USER siftlab
 # No /data volume mount, no SQLite, no API key hashes.
 EXPOSE 8001
 
-CMD ["uvicorn", "browser_worker.server:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
+CMD ["uvicorn", "browser_worker.server:create_worker_app", "--factory", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]

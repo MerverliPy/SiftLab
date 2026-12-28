@@ -114,6 +114,3 @@ def create_worker_app(
         return {"cancelled": cancelled, "job_id": job_id}
 
     return app
-
-
-app = create_worker_app()

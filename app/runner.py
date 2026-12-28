@@ -254,6 +254,10 @@ class JobRunner:
                         self.artifacts.sweep_expired,
                         self.settings.artifact_retention_days,
                     )
+                    await asyncio.to_thread(
+                        self.store.sweep_expired_jobs,
+                        self.settings.job_retention_days,
+                    )
                     self._last_sweep = now
 
                 for done_task in [t for t in self._active_tasks if t.done()]:

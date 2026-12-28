@@ -433,3 +433,99 @@ def test_gate_telemetry_adaptive_totals_and_no_key_secret_leakage(tmp_path: Path
     assert key_hash not in serialized
     assert prefix not in serialized
     assert "key_hash" not in serialized
+
+
+def _age_job_terminal_timestamps(db_path: Path, job_id: str, days: int) -> None:
+    old = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            UPDATE jobs
+            SET created_at = ?,
+                started_at = CASE WHEN started_at IS NOT NULL THEN ? ELSE NULL END,
+                finished_at = CASE WHEN finished_at IS NOT NULL THEN ? ELSE NULL END
+            WHERE id = ?
+            """,
+            (old, old, old, job_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_sweep_expired_jobs_deletes_only_old_terminal_jobs_and_cascades(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+
+    old_running = store.create_job("https://example.com/old-running", mode="http")
+    claimed = store.claim_next_job("worker-1", lease_seconds=60)
+    assert claimed is not None and claimed["id"] == old_running["id"]
+    _age_job_terminal_timestamps(db_path, old_running["id"], days=120)
+
+    old_queued = store.create_job("https://example.com/old-queued", mode="http")
+    _age_job_terminal_timestamps(db_path, old_queued["id"], days=120)
+
+    old_terminal_ids: list[str] = []
+    for status in ("completed", "failed", "blocked", "cancelled"):
+        job = store.create_job(f"https://example.com/old-{status}", mode="http")
+        if status == "cancelled":
+            assert store.request_cancel(job["id"]) is True
+        else:
+            assert store.finish_job(job["id"], status=status) is True
+        store.record_attempt(
+            job["id"],
+            {"attempt_num": 1, "tier": "http", "status_code": 200, "outcome": status},
+        )
+        store.save_extraction_records(
+            job["id"],
+            None,
+            [{"title": {"value": status, "match_mode": "direct", "similarity": 1.0}}],
+        )
+        _age_job_terminal_timestamps(db_path, job["id"], days=120)
+        old_terminal_ids.append(job["id"])
+
+    recent_completed = store.create_job("https://example.com/recent-completed", mode="http")
+    assert store.finish_job(recent_completed["id"], status="completed") is True
+    store.record_attempt(
+        recent_completed["id"],
+        {"attempt_num": 1, "tier": "http", "status_code": 200, "outcome": "completed"},
+    )
+    store.save_extraction_records(
+        recent_completed["id"],
+        None,
+        [{"title": {"value": "recent", "match_mode": "direct", "similarity": 1.0}}],
+    )
+
+    removed = store.sweep_expired_jobs(90)
+
+    assert removed == 4
+    for job_id in old_terminal_ids:
+        assert store.get_job(job_id) is None
+        assert store.get_attempts(job_id) == []
+        assert store.get_extraction_records(job_id) == []
+
+    assert store.get_job(old_running["id"])["status"] == "running"
+    assert store.get_job(old_queued["id"])["status"] == "queued"
+    assert store.get_job(recent_completed["id"])["status"] == "completed"
+    assert len(store.get_attempts(recent_completed["id"])) == 1
+    assert len(store.get_extraction_records(recent_completed["id"])) == 1
+
+    preserved_old_terminal = store.create_job("https://example.com/preserved", mode="http")
+    assert store.finish_job(preserved_old_terminal["id"], status="completed") is True
+    _age_job_terminal_timestamps(db_path, preserved_old_terminal["id"], days=500)
+
+    assert store.sweep_expired_jobs(0) == 0
+    assert store.get_job(preserved_old_terminal["id"]) is not None
+
+
+def test_settings_job_retention_days_default_and_zero_disable(monkeypatch):
+    monkeypatch.delenv("JOB_RETENTION_DAYS", raising=False)
+    assert Settings.from_env().job_retention_days == 90
+
+    monkeypatch.setenv("JOB_RETENTION_DAYS", "0")
+    assert Settings.from_env().job_retention_days == 0
+
+    monkeypatch.setenv("JOB_RETENTION_DAYS", "-5")
+    assert Settings.from_env().job_retention_days == 0

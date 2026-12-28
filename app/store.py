@@ -640,6 +640,38 @@ class SqliteJobStore:
             )
             return cur.rowcount > 0
 
+    def sweep_expired_jobs(self, retention_days: int, now_iso: str | None = None) -> int:
+        if retention_days <= 0:
+            return 0
+        now_dt = (
+            datetime.fromisoformat(now_iso)
+            if now_iso is not None
+            else datetime.now(timezone.utc)
+        )
+        cutoff = (now_dt - timedelta(days=retention_days)).isoformat()
+        statuses = ("completed", "failed", "blocked", "cancelled")
+        placeholders = ",".join("?" for _ in statuses)
+        where_sql = (
+            f"status IN ({placeholders}) AND COALESCE(finished_at, created_at) < ?"
+        )
+        params = (*statuses, cutoff)
+        with self._write_tx() as conn:
+            conn.execute(
+                f"DELETE FROM job_attempts WHERE job_id IN "
+                f"(SELECT id FROM jobs WHERE {where_sql})",
+                params,
+            )
+            conn.execute(
+                f"DELETE FROM extraction_results WHERE job_id IN "
+                f"(SELECT id FROM jobs WHERE {where_sql})",
+                params,
+            )
+            cur = conn.execute(
+                f"DELETE FROM jobs WHERE {where_sql}",
+                params,
+            )
+            return cur.rowcount
+
     # --- Profiles (single-record flat fields in v0.1.0) ---
     def create_profile(
         self,

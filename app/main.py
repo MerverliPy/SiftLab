@@ -45,6 +45,7 @@ LOGIN_RATE_LIMIT_WINDOW_S = 300.0
 LOGIN_RATE_LIMIT_MAX_BUCKETS = 1024
 CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
 PROFILE_NOT_FOUND_ERROR = "Profile not found"
+API_KEY_TOUCH_INTERVAL_S = 60.0
 
 
 class JobCreateRequest(BaseModel):
@@ -151,6 +152,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     login_failures: dict[str, deque[float]] = defaultdict(deque)
     app.state.login_failures = login_failures
+    api_key_touch_times: dict[str, float] = {}
 
     def _is_trusted_proxy(request: Request) -> bool:
         peer = request.client.host if request.client else ""
@@ -212,7 +214,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             raise HTTPException(status_code=401, detail="Admin session required")
         _check_csrf_origin(request)
 
-    def require_auth(
+    async def require_auth(
         request: Request,
         required_scope: str,
         authorization: str | None = Header(default=None),
@@ -222,7 +224,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return {"role": "admin", "scopes": list(VALID_SCOPES)}
         if authorization and authorization.lower().startswith("bearer "):
             raw_key = authorization.split(" ", 1)[1].strip()
-            rec = store.lookup_api_key(hash_api_key(raw_key)) if raw_key else None
+            rec = (
+                await asyncio.to_thread(store.lookup_api_key, hash_api_key(raw_key))
+                if raw_key
+                else None
+            )
             if rec is None:
                 raise HTTPException(
                     status_code=401,
@@ -231,7 +237,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 )
             if not has_scope(rec["scopes"], required_scope):
                 raise HTTPException(status_code=403, detail=f"Missing required scope: {required_scope}")
-            store.touch_api_key(rec["id"])
+            now = time.monotonic()
+            last_touch = api_key_touch_times.get(rec["id"])
+            if last_touch is None or now - last_touch >= API_KEY_TOUCH_INTERVAL_S:
+                api_key_touch_times[rec["id"]] = now
+                await asyncio.to_thread(store.touch_api_key, rec["id"])
             return {"role": "api_key", "id": rec["id"], "scopes": rec["scopes"]}
         raise HTTPException(
             status_code=401,
@@ -240,8 +250,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
 
     def scope_dep(scope: str):
-        def _dep(request: Request, authorization: str | None = Header(default=None)) -> dict[str, Any]:
-            return require_auth(request, scope, authorization)
+        async def _dep(
+            request: Request,
+            authorization: str | None = Header(default=None),
+        ) -> dict[str, Any]:
+            return await require_auth(request, scope, authorization)
 
         return _dep
 
@@ -321,10 +334,15 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     ) -> dict[str, Any]:
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
-        if body.profile_id and store.get_profile(body.profile_id) is None:
+        if (
+            body.profile_id
+            and await asyncio.to_thread(store.get_profile, body.profile_id) is None
+        ):
             raise HTTPException(status_code=404, detail=PROFILE_NOT_FOUND_ERROR)
         if auth["role"] == "api_key":
-            active = store.count_active_jobs_for_key(auth["id"])
+            active = await asyncio.to_thread(
+                store.count_active_jobs_for_key, auth["id"]
+            )
             if active >= cfg.max_queued_jobs_per_key:
                 raise HTTPException(
                     status_code=429,
@@ -338,7 +356,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             )
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
-        return store.create_job(
+        return await asyncio.to_thread(
+            store.create_job,
             url=body.url,
             mode=body.mode,
             profile_id=body.profile_id,
@@ -350,7 +369,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def api_list_jobs(limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
         if limit < 1:
             raise HTTPException(status_code=400, detail="limit must be positive")
-        return store.list_jobs(limit=min(limit, 200), status=status)
+        return await asyncio.to_thread(
+            store.list_jobs, limit=min(limit, 200), status=status
+        )
 
     @app.get("/api/v1/stats", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_stats() -> dict[str, Any]:
@@ -365,17 +386,22 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/api/v1/jobs/{job_id}", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_get_job(job_id: str) -> dict[str, Any]:
-        job = store.get_job(job_id)
+        job = await asyncio.to_thread(store.get_job, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
-        job["attempts"] = store.get_attempts(job_id)
-        job["fields"] = store.get_extraction_results(job_id)
-        job["items"] = store.get_extraction_records(job_id)
+        attempts, fields, items = await asyncio.gather(
+            asyncio.to_thread(store.get_attempts, job_id),
+            asyncio.to_thread(store.get_extraction_results, job_id),
+            asyncio.to_thread(store.get_extraction_records, job_id),
+        )
+        job["attempts"] = attempts
+        job["fields"] = fields
+        job["items"] = items
         return job
 
     @app.post("/api/v1/jobs/{job_id}/cancel", dependencies=[Depends(scope_dep("jobs:write"))])
     async def api_cancel_job(job_id: str) -> dict[str, Any]:
-        ok = store.request_cancel(job_id)
+        ok = await asyncio.to_thread(store.request_cancel, job_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Job not found or already finished")
         await browser_client.cancel(job_id)
@@ -453,11 +479,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/api/v1/profiles", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_list_profiles() -> list[dict[str, Any]]:
-        return store.list_profiles()
+        return await asyncio.to_thread(store.list_profiles)
 
     @app.get("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_get_profile(profile_id: str) -> dict[str, Any]:
-        profile = store.get_profile(profile_id)
+        profile = await asyncio.to_thread(store.get_profile, profile_id)
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         return profile
@@ -465,7 +491,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     @app.post("/api/v1/profiles", status_code=201, dependencies=[Depends(scope_dep("profiles:write"))])
     async def api_create_profile(body: ProfileCreateRequest) -> dict[str, Any]:
         try:
-            return store.create_profile(
+            return await asyncio.to_thread(
+                store.create_profile,
                 name=body.name,
                 description=body.description,
                 target_url_pattern=body.target_url_pattern,
@@ -478,7 +505,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.patch("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("profiles:write"))])
     async def api_patch_profile(profile_id: str, body: ProfilePatchRequest) -> dict[str, Any]:
-        existing = store.get_profile(profile_id)
+        existing = await asyncio.to_thread(store.get_profile, profile_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         updates = body.model_dump(exclude_unset=True)
@@ -506,7 +533,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
 
         try:
-            updated = store.update_profile(
+            updated = await asyncio.to_thread(
+                store.update_profile,
                 profile_id=profile_id,
                 name=name,
                 description=description,
@@ -523,7 +551,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.delete("/api/v1/profiles/{profile_id}", dependencies=[Depends(scope_dep("profiles:write"))])
     async def api_delete_profile(profile_id: str) -> dict[str, Any]:
-        if not store.delete_profile(profile_id):
+        if not await asyncio.to_thread(store.delete_profile, profile_id):
             raise HTTPException(status_code=404, detail="Profile not found")
         return {"deleted": True, "id": profile_id}
 
@@ -534,12 +562,18 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not clean_scopes:
             raise HTTPException(status_code=400, detail="Select at least one valid scope")
         raw, prefix, key_hash = generate_api_key()
-        rec = store.create_api_key(name=name, key_prefix=prefix, key_hash=key_hash, scopes=clean_scopes)
+        rec = await asyncio.to_thread(
+            store.create_api_key,
+            name=name,
+            key_prefix=prefix,
+            key_hash=key_hash,
+            scopes=clean_scopes,
+        )
         return {**rec, "raw_key": raw}
 
     @app.delete("/api/v1/keys/{key_id}", dependencies=[Depends(require_admin_ui)])
     async def api_revoke_key(key_id: str) -> dict[str, Any]:
-        if not store.revoke_api_key(key_id):
+        if not await asyncio.to_thread(store.revoke_api_key, key_id):
             raise HTTPException(status_code=404, detail="Key not found")
         return {"revoked": True, "id": key_id}
 
@@ -550,6 +584,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
+        stats, jobs, profiles = await asyncio.gather(
+            asyncio.to_thread(store.job_stats),
+            asyncio.to_thread(store.list_jobs, limit=50),
+            asyncio.to_thread(store.list_profiles),
+        )
         return templates.TemplateResponse(
             request,
             "jobs.html",
@@ -557,9 +596,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "active_nav": "jobs",
                 "version": __version__,
                 "bw_status": bw.get("status", "unavailable"),
-                "stats": store.job_stats(),
-                "jobs": store.list_jobs(limit=50),
-                "profiles": store.list_profiles(),
+                "stats": stats,
+                "jobs": jobs,
+                "profiles": profiles,
             },
         )
 
@@ -578,7 +617,10 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "<div class='text-rose-400 text-sm p-2'>Invalid fetch mode.</div>",
                 status_code=400,
             )
-        if profile_id and store.get_profile(profile_id) is None:
+        if (
+            profile_id
+            and await asyncio.to_thread(store.get_profile, profile_id) is None
+        ):
             return HTMLResponse(
                 f"<div class='text-rose-400 text-sm p-2'>{PROFILE_NOT_FOUND_ERROR}</div>",
                 status_code=404,
@@ -597,22 +639,29 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         except SSRFBlockedError as exc:
             escaped = html_lib.escape(str(exc))
             return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {escaped}</div>", status_code=400)
-        job = store.create_job(url=url, mode=mode, profile_id=profile_id or None)
+        job = await asyncio.to_thread(
+            store.create_job, url=url, mode=mode, profile_id=profile_id or None
+        )
         return RedirectResponse(f"/jobs/{job['id']}", status_code=303)
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse)
     async def ui_job_detail(request: Request, job_id: str) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
-        job = store.get_job(job_id)
+        job = await asyncio.to_thread(store.get_job, job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         bw = await browser_client.health()
-        markdown, json_text, csv_text, raw_slice = await asyncio.gather(
-            asyncio.to_thread(artifacts.read_text, job_id, "content.md"),
-            asyncio.to_thread(artifacts.read_text, job_id, "result.json"),
-            asyncio.to_thread(artifacts.read_text, job_id, "result.csv"),
-            asyncio.to_thread(artifacts.read_slice, job_id, "raw.html", 0, 20000),
+        markdown, json_text, csv_text, raw_slice, attempts, fields, items = (
+            await asyncio.gather(
+                asyncio.to_thread(artifacts.read_text, job_id, "content.md"),
+                asyncio.to_thread(artifacts.read_text, job_id, "result.json"),
+                asyncio.to_thread(artifacts.read_text, job_id, "result.csv"),
+                asyncio.to_thread(artifacts.read_slice, job_id, "raw.html", 0, 20000),
+                asyncio.to_thread(store.get_attempts, job_id),
+                asyncio.to_thread(store.get_extraction_results, job_id),
+                asyncio.to_thread(store.get_extraction_records, job_id),
+            )
         )
         raw_html = raw_slice[0].decode("utf-8", errors="replace") if raw_slice else ""
         return templates.TemplateResponse(
@@ -623,9 +672,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "version": __version__,
                 "bw_status": bw.get("status", "unavailable"),
                 "job": job,
-                "attempts": store.get_attempts(job_id),
-                "fields": store.get_extraction_results(job_id),
-                "items": store.get_extraction_records(job_id),
+                "attempts": attempts,
+                "fields": fields,
+                "items": items,
                 "markdown": markdown or "",
                 "json_text": json_text or "",
                 "csv_text": csv_text or "",
@@ -638,8 +687,15 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
-        jobs = store.list_jobs(limit=25)
-        selected_job = store.get_job(job_id) if job_id else (jobs[0] if jobs else None)
+        jobs, profiles = await asyncio.gather(
+            asyncio.to_thread(store.list_jobs, limit=25),
+            asyncio.to_thread(store.list_profiles),
+        )
+        selected_job = (
+            await asyncio.to_thread(store.get_job, job_id)
+            if job_id
+            else (jobs[0] if jobs else None)
+        )
         return templates.TemplateResponse(
             request,
             "lab.html",
@@ -649,7 +705,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "bw_status": bw.get("status", "unavailable"),
                 "jobs": jobs,
                 "selected_job": selected_job,
-                "profiles": store.list_profiles(),
+                "profiles": profiles,
             },
         )
 
@@ -658,6 +714,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
+        profiles = await asyncio.to_thread(store.list_profiles)
         return templates.TemplateResponse(
             request,
             "profiles.html",
@@ -665,7 +722,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "active_nav": "profiles",
                 "version": __version__,
                 "bw_status": bw.get("status", "unavailable"),
-                "profiles": store.list_profiles(),
+                "profiles": profiles,
             },
         )
 
@@ -674,6 +731,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
+        keys = await asyncio.to_thread(store.list_api_keys)
         return templates.TemplateResponse(
             request,
             "settings.html",
@@ -682,7 +740,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "version": __version__,
                 "bw_status": bw.get("status", "unavailable"),
                 "bw_detail": bw,
-                "keys": store.list_api_keys(),
+                "keys": keys,
                 "allow_private": cfg.allow_private_networks,
                 "retention_days": cfg.artifact_retention_days,
                 "valid_scopes": sorted(VALID_SCOPES),
@@ -690,6 +748,3 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
 
     return app
-
-
-app = create_app(start_background=True)

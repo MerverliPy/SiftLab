@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from app.artifacts import FileArtifactStore
 from app.auth import generate_api_key, hash_api_key
 from app.config import Settings
-from app.main import create_app
+from app.main import API_KEY_TOUCH_INTERVAL_S, create_app
 from app.store import SqliteJobStore
 
 
@@ -576,3 +576,58 @@ def test_stats_endpoint_requires_auth_and_returns_telemetry_disk_and_proxy(tmp_p
     assert "test-password" not in raw_json
     assert "test-secret-key" not in raw_json
     assert "test-worker-token" not in raw_json
+
+
+def test_api_key_touch_is_debounced_and_offloaded(tmp_path: Path, monkeypatch):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    raw_key, prefix, key_hash = generate_api_key()
+    key = store.create_api_key("rapid-reader", prefix, key_hash, ["jobs:read"])
+
+    def _assert_off_loop(method_name: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(f"{method_name} must be offloaded with asyncio.to_thread")
+
+    lookup_calls: list[str] = []
+    real_lookup = SqliteJobStore.lookup_api_key
+
+    def checked_lookup(self: SqliteJobStore, key_hash_arg: str):
+        _assert_off_loop("lookup_api_key")
+        lookup_calls.append(key_hash_arg)
+        return real_lookup(self, key_hash_arg)
+
+    touch_calls: list[str] = []
+    real_touch = SqliteJobStore.touch_api_key
+
+    def checked_touch(self: SqliteJobStore, key_id: str) -> None:
+        _assert_off_loop("touch_api_key")
+        touch_calls.append(key_id)
+        real_touch(self, key_id)
+
+    list_calls: list[tuple[int, str | None]] = []
+    real_list = SqliteJobStore.list_jobs
+
+    def checked_list(self: SqliteJobStore, limit: int = 50, status: str | None = None):
+        _assert_off_loop("list_jobs")
+        list_calls.append((limit, status))
+        return real_list(self, limit=limit, status=status)
+
+    monkeypatch.setattr(SqliteJobStore, "lookup_api_key", checked_lookup)
+    monkeypatch.setattr(SqliteJobStore, "touch_api_key", checked_touch)
+    monkeypatch.setattr(SqliteJobStore, "list_jobs", checked_list)
+
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    for _ in range(5):
+        resp = client.get("/api/v1/jobs", headers=headers)
+        assert resp.status_code == 200
+
+    assert API_KEY_TOUCH_INTERVAL_S == 60.0
+    assert len(lookup_calls) == 5
+    assert touch_calls == [key["id"]]
+    assert len(list_calls) == 5

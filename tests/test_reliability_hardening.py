@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -350,3 +353,84 @@ async def test_runner_loop_offloads_retention_sweep_to_thread(tmp_path: Path, mo
 
     assert sweep_threads
     assert all(tid != loop_thread for tid in sweep_threads)
+
+
+def test_importing_app_and_worker_modules_has_no_startup_side_effects(tmp_path: Path):
+    env = os.environ.copy()
+    for name in (
+        "SIFTLAB_ADMIN_PASSWORD",
+        "SIFTLAB_SESSION_SECRET",
+        "INTERNAL_WORKER_TOKEN",
+        "SIFTLAB_DATA_DIR",
+    ):
+        env.pop(name, None)
+    env["SIFTLAB_STRICT_SECRETS"] = "true"
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import app.main, browser_worker.server"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "data").exists()
+
+
+async def test_runner_retention_sweep_also_sweeps_expired_jobs(tmp_path: Path, monkeypatch):
+    settings = _make_settings(tmp_path, job_retention_days=17)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+
+    real_monotonic = runner_module.time.monotonic
+    t0 = real_monotonic()
+    monkeypatch.setattr(
+        runner_module.time,
+        "monotonic",
+        lambda: 42.0 + (real_monotonic() - t0),
+    )
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    artifact_swept = asyncio.Event()
+    store_swept = asyncio.Event()
+    artifact_threads: list[int] = []
+    store_threads: list[int] = []
+    artifact_retention: list[int] = []
+    store_retention: list[int] = []
+
+    def fake_artifact_sweep(retention_days: int) -> int:
+        artifact_threads.append(threading.get_ident())
+        artifact_retention.append(retention_days)
+        loop.call_soon_threadsafe(artifact_swept.set)
+        return 0
+
+    def fake_store_sweep(retention_days: int) -> int:
+        store_threads.append(threading.get_ident())
+        store_retention.append(retention_days)
+        loop.call_soon_threadsafe(store_swept.set)
+        return 0
+
+    monkeypatch.setattr(artifacts, "sweep_expired", fake_artifact_sweep)
+    monkeypatch.setattr(store, "sweep_expired_jobs", fake_store_sweep)
+
+    await runner.start()
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(artifact_swept.wait(), store_swept.wait()),
+            timeout=2.0,
+        )
+    finally:
+        await runner.stop()
+
+    assert artifact_threads
+    assert all(tid != loop_thread for tid in artifact_threads)
+    assert store_threads
+    assert all(tid != loop_thread for tid in store_threads)
+    assert artifact_retention[0] == settings.artifact_retention_days
+    assert store_retention[0] == 17

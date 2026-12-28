@@ -75,6 +75,7 @@ class Settings:
     lease_duration_s: int
     poll_interval_s: float
     process_pool_workers: int
+    job_retention_days: int = 90
     ssrf_proxy_host: str = "127.0.0.1"
     ssrf_proxy_token: str | None = None
     max_http_response_bytes: int = 10_485_760
@@ -152,6 +153,7 @@ class Settings:
             ssrf_proxy_port=int(os.getenv("SSRF_PROXY_PORT", "8899")),
             ssrf_proxy_token=(os.getenv("SSRF_PROXY_TOKEN") or "").strip() or None,
             artifact_retention_days=max(1, int(os.getenv("ARTIFACT_RETENTION_DAYS", "30"))),
+            job_retention_days=max(0, int(os.getenv("JOB_RETENTION_DAYS", "90"))),
             lease_duration_s=max(30, int(os.getenv("LEASE_DURATION_S", "90"))),
             poll_interval_s=max(0.05, float(os.getenv("POLL_INTERVAL_S", "0.5"))),
             process_pool_workers=max(1, int(os.getenv("PROCESS_POOL_WORKERS", "2"))),

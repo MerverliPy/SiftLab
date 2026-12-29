@@ -487,3 +487,42 @@ def test_lab_test_auto_save_requires_profiles_write_scope(tmp_path: Path):
     assert allowed.status_code == 200
     assert (cfg.adaptive_dir / "prof_target.json").is_file()
 
+
+def test_admin_logout_revokes_session_token_jti(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    cookie_val = client.cookies.get("siftlab_session")
+    assert cookie_val
+
+    assert client.get("/api/v1/jobs").status_code == 200
+    assert client.post("/logout", follow_redirects=False).status_code == 303
+
+    # Replaying the logged-out session cookie must be rejected
+    replay = TestClient(app)
+    replay.cookies.set("siftlab_session", cookie_val)
+    assert replay.get("/api/v1/jobs").status_code == 401
+
+
+def test_csrf_blocks_cross_site_sec_fetch_site(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    blocked = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com", "mode": "http"},
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert blocked.status_code == 403
+
+    same_origin = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com", "mode": "http"},
+        headers={"Sec-Fetch-Site": "same-origin"},
+    )
+    assert same_origin.status_code == 201
+
+

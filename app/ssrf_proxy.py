@@ -17,6 +17,16 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+BLOCKED_V4_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    TAILSCALE_CGNAT,
+)
+BLOCKED_V6_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 well-known prefix
+    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.ip_network("2002::/16"),       # 6to4 transition
+    ipaddress.ip_network("2001::/32"),       # Teredo tunneling
+)
 ALLOWED_SCHEMES = {"http", "https"}
 DEFAULT_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
 TOO_MANY_REQUESTS_MESSAGE = "Too Many Requests"
@@ -61,7 +71,9 @@ def is_ip_blocked(ip_str: str, allow_private: bool = False) -> bool:
         or ip.is_unspecified
     ):
         return True
-    if ip.version == 4 and ip in TAILSCALE_CGNAT:
+    if ip.version == 4 and any(ip in net for net in BLOCKED_V4_NETWORKS):
+        return True
+    if ip.version == 6 and any(ip in net for net in BLOCKED_V6_NETWORKS):
         return True
     return False
 
@@ -388,8 +400,8 @@ class SSRFEgressProxy:
                     asyncio.open_connection(pinned.pinned_ip, pinned.port),
                     timeout=15,
                 )
-            except Exception as exc:
-                await self._send_error(writer, 502, f"Bad Gateway: {exc}")
+            except Exception:
+                await self._send_error(writer, 502, "Bad Gateway")
                 return
 
             if method.upper() == "CONNECT":

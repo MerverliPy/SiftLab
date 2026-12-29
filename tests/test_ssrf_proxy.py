@@ -36,9 +36,15 @@ from app.ssrf_proxy import (
         "100.64.0.42",
         "100.64.0.43",
         "0.0.0.0",
+        "0.1.2.3",
+        "0.255.255.1",
         "224.0.0.1",
         "fe80::1",
         "fc00::1",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b:1::1",
+        "2002:7f00:0001::",
+        "2001:0000::1",
     ],
 )
 def test_blocks_private_loopback_link_local_and_tailscale_ips(ip: str):

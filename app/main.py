@@ -27,6 +27,7 @@ from app.artifacts import DISK_LOW_ERROR, FileArtifactStore
 from app.auth import (
     VALID_SCOPES,
     create_session_token,
+    extract_session_jti,
     generate_api_key,
     has_scope,
     hash_api_key,
@@ -205,6 +206,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     login_failures: dict[str, deque[float]] = defaultdict(deque)
     app.state.login_failures = login_failures
+    revoked_session_jtis: dict[str, int] = {}
+    app.state.revoked_session_jtis = revoked_session_jtis
     api_key_touch_times: dict[str, float] = {}
 
     def _is_trusted_proxy(request: Request) -> bool:
@@ -249,6 +252,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         host = (forwarded_host or request.headers.get("host") or "").split(",", 1)[0].strip().lower()
         if not host:
             return
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
         origin = request.headers.get("origin")
         if origin:
             if urlsplit(origin).netloc.lower() != host:
@@ -260,7 +266,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
 
     def is_admin(request: Request) -> bool:
-        return verify_session_token(request.cookies.get(SESSION_COOKIE), cfg.session_secret)
+        return verify_session_token(
+            request.cookies.get(SESSION_COOKIE),
+            cfg.session_secret,
+            revoked_jtis=revoked_session_jtis,
+        )
 
     def require_admin_ui(request: Request) -> None:
         if not is_admin(request):
@@ -375,6 +385,18 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     async def logout(request: Request) -> RedirectResponse:
         if is_admin(request):
             _check_csrf_origin(request)
+            token_jti = extract_session_jti(request.cookies.get(SESSION_COOKIE), cfg.session_secret)
+            if token_jti is not None:
+                jti, expires = token_jti
+                now_ts = int(time.time())
+                for old_jti, old_exp in list(revoked_session_jtis.items()):
+                    if old_exp <= now_ts:
+                        revoked_session_jtis.pop(old_jti, None)
+                if len(revoked_session_jtis) >= 1024:
+                    oldest = next(iter(revoked_session_jtis), None)
+                    if oldest is not None:
+                        revoked_session_jtis.pop(oldest, None)
+                revoked_session_jtis[jti] = expires
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE)
         return resp

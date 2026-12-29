@@ -14,11 +14,26 @@ class JobStore(Protocol):
         wait_for_selector: str | None = None,
         max_attempts: int = 3,
         created_by_key_id: str | None = None,
+        parent_job_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_job(self, job_id: str) -> dict[str, Any] | None: ...
 
-    def list_jobs(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]: ...
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = 0,
+        parent_job_id: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def count_jobs(
+        self,
+        status: str | None = None,
+        search: str | None = None,
+        parent_job_id: str | None = None,
+    ) -> int: ...
 
     def claim_next_job(
         self, worker_id: str, lease_seconds: int = 90, now_iso: str | None = None

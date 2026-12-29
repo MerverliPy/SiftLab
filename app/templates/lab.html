@@ -28,10 +28,17 @@
   </div>
   <div class="grid md:grid-cols-2 gap-5">
     <div class="space-y-3">
-      <div class="text-xs uppercase tracking-wider text-slate-400">Selectors JSON</div>
-      <textarea id="lab-selectors" rows="10" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
+      <div class="flex items-center justify-between">
+        <div class="text-xs uppercase tracking-wider text-slate-400">Selectors</div>
+        <button type="button" id="lab-add-row-btn" onclick="addSelectorRow()" class="px-2.5 py-1 rounded bg-card border border-line hover:border-accent text-xs text-white">+ Add Field</button>
+      </div>
+      <div id="lab-selector-rows" class="space-y-2"></div>
+      <details class="text-xs">
+        <summary class="cursor-pointer text-slate-400 hover:text-slate-200 mb-1">Raw Selectors JSON (synced)</summary>
+        <textarea id="lab-selectors" rows="8" oninput="syncRowsFromJson()" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
   {"name": "title", "selector": "h1", "type": "css", "adaptive": true, "required": true}
 ]</textarea>
+      </details>
       <div class="grid grid-cols-2 gap-2">
         <input id="lab-item-selector" name="item_selector" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
         <select id="lab-item-selector-type" name="item_selector_type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
@@ -59,6 +66,79 @@
     const LAB_PROFILES = {{ profiles | tojson }};
     let editingProfileId = '';
 
+    function escapeAttr(val) {
+      return String(val == null ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function createSelectorRowElement(spec) {
+      const s = spec || { name: '', selector: '', type: 'css', attr: '', adaptive: true, required: false };
+      const row = document.createElement('div');
+      row.className = 'lab-sel-row bg-canvas border border-line rounded-md p-2 space-y-1.5';
+      row.innerHTML =
+        '<div class="grid grid-cols-12 gap-1.5">' +
+          '<input type="text" data-field="name" placeholder="field" value="' + escapeAttr(s.name || '') + '" oninput="syncJsonFromRows()" class="col-span-4 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<input type="text" data-field="selector" placeholder="CSS or XPath selector" value="' + escapeAttr(s.selector || '') + '" oninput="syncJsonFromRows()" class="col-span-5 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<select data-field="type" onchange="syncJsonFromRows()" class="col-span-3 px-2 py-1 rounded bg-panel border border-line text-xs text-white">' +
+            '<option value="css"' + ((s.type || 'css') === 'css' ? ' selected' : '') + '>css</option>' +
+            '<option value="xpath"' + (s.type === 'xpath' ? ' selected' : '') + '>xpath</option>' +
+            '<option value="text"' + (s.type === 'text' ? ' selected' : '') + '>text</option>' +
+          '</select>' +
+        '</div>' +
+        '<div class="flex flex-wrap items-center gap-3 text-xs text-slate-300">' +
+          '<input type="text" data-field="attr" placeholder="attr (e.g. href)" value="' + escapeAttr(s.attr || '') + '" oninput="syncJsonFromRows()" class="w-32 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<label class="inline-flex items-center gap-1"><input type="checkbox" data-field="adaptive"' + (s.adaptive !== false ? ' checked' : '') + ' onchange="syncJsonFromRows()" /> adaptive</label>' +
+          '<label class="inline-flex items-center gap-1"><input type="checkbox" data-field="required"' + (s.required ? ' checked' : '') + ' onchange="syncJsonFromRows()" /> required</label>' +
+          '<button type="button" onclick="this.closest(\'.lab-sel-row\').remove(); syncJsonFromRows();" class="ml-auto text-rose-400 hover:text-rose-300">Remove</button>' +
+        '</div>';
+      return row;
+    }
+
+    function renderSelectorRows(list) {
+      const container = document.getElementById('lab-selector-rows');
+      if (!container) return;
+      container.innerHTML = '';
+      (Array.isArray(list) ? list : []).forEach(spec => {
+        container.appendChild(createSelectorRowElement(spec));
+      });
+    }
+
+    function addSelectorRow() {
+      const container = document.getElementById('lab-selector-rows');
+      if (!container) return;
+      container.appendChild(createSelectorRowElement());
+      syncJsonFromRows();
+    }
+
+    function syncJsonFromRows() {
+      const rows = Array.from(document.querySelectorAll('#lab-selector-rows .lab-sel-row'));
+      const list = rows.map(row => {
+        const spec = {
+          name: row.querySelector('[data-field="name"]').value.trim(),
+          selector: row.querySelector('[data-field="selector"]').value.trim(),
+          type: row.querySelector('[data-field="type"]').value,
+          adaptive: row.querySelector('[data-field="adaptive"]').checked,
+          required: row.querySelector('[data-field="required"]').checked
+        };
+        const attrVal = row.querySelector('[data-field="attr"]').value.trim();
+        if (attrVal) spec.attr = attrVal;
+        return spec;
+      }).filter(s => s.name || s.selector);
+      document.getElementById('lab-selectors').value = JSON.stringify(list, null, 2);
+    }
+
+    function syncRowsFromJson() {
+      try {
+        const parsed = JSON.parse(document.getElementById('lab-selectors').value);
+        if (Array.isArray(parsed)) renderSelectorRows(parsed);
+      } catch (_e) {
+        // Ignore partial JSON while user is typing
+      }
+    }
+
     function loadSelectedProfile() {
       const sel = document.getElementById('lab-profile-select');
       const saveBtn = document.getElementById('lab-save-profile-btn');
@@ -71,10 +151,13 @@
       editingProfileId = chosen.id;
       document.getElementById('profile-name').value = chosen.name || '';
       document.getElementById('lab-selectors').value = JSON.stringify(chosen.selectors || [], null, 2);
+      renderSelectorRows(chosen.selectors || []);
       document.getElementById('lab-item-selector').value = chosen.item_selector || '';
       document.getElementById('lab-item-selector-type').value = chosen.item_selector_type || 'css';
       saveBtn.textContent = 'Update Profile';
     }
+
+    syncRowsFromJson();
 
     function renderItemsTable(data) {
       const container = document.getElementById('lab-items');

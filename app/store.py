@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import sqlite3
 import uuid
@@ -42,6 +43,57 @@ def _normalize_hostname(url: str) -> str:
         return (urlsplit(url).hostname or "").lower()
     except ValueError:
         return ""
+
+
+def match_profile_by_url(url: str, profiles: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the best matching profile for url based on target_url_pattern.
+
+    Exact normalized matches win over wildcard patterns; among wildcards, the
+    longest pattern wins. Empty patterns are ignored.
+    """
+    norm_url = _normalize_url(url)
+    best_exact: tuple[int, dict[str, Any]] | None = None
+    best_glob: tuple[int, dict[str, Any]] | None = None
+    for profile in profiles:
+        raw_pattern = (profile.get("target_url_pattern") or "").strip()
+        if not raw_pattern:
+            continue
+        norm_pattern = _normalize_url(raw_pattern)
+        is_glob = any(ch in raw_pattern for ch in ("*", "?", "["))
+        if not is_glob:
+            if norm_url == norm_pattern or url == raw_pattern:
+                score = len(raw_pattern)
+                if best_exact is None or score > best_exact[0]:
+                    best_exact = (score, profile)
+        elif fnmatch.fnmatchcase(norm_url, norm_pattern) or fnmatch.fnmatchcase(url, raw_pattern):
+            score = len(raw_pattern)
+            if best_glob is None or score > best_glob[0]:
+                best_glob = (score, profile)
+    if best_exact is not None:
+        return best_exact[1]
+    return best_glob[1] if best_glob is not None else None
+
+
+def compute_extraction_diff(
+    previous_fields: dict[str, dict[str, Any]],
+    current_fields: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute structured field-level changes between two extracted field maps."""
+    changes: list[dict[str, Any]] = []
+    all_names = sorted(set(previous_fields) | set(current_fields))
+    for name in all_names:
+        prev_val = previous_fields.get(name, {}).get("value") if name in previous_fields else None
+        curr_val = current_fields.get(name, {}).get("value") if name in current_fields else None
+        if prev_val == curr_val:
+            continue
+        if prev_val is None and curr_val is not None:
+            kind = "added"
+        elif prev_val is not None and curr_val is None:
+            kind = "removed"
+        else:
+            kind = "changed"
+        changes.append({"field": name, "kind": kind, "before": prev_val, "after": curr_val})
+    return changes
 
 
 def _utc_now() -> str:
@@ -203,6 +255,41 @@ class SqliteJobStore:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_results_job_row ON extraction_results(job_id, row_index)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_parent_job_id ON jobs(parent_job_id)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watches (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'auto',
+                profile_id TEXT,
+                wait_for_selector TEXT,
+                baseline_job_id TEXT,
+                last_job_id TEXT,
+                last_checked_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watch_changes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                watch_id TEXT NOT NULL,
+                previous_job_id TEXT,
+                current_job_id TEXT NOT NULL,
+                diff_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(watch_id) REFERENCES watches(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_watch_changes_created ON watch_changes(created_at DESC)"
+        )
 
     def create_job(
         self,
@@ -212,16 +299,31 @@ class SqliteJobStore:
         wait_for_selector: str | None = None,
         max_attempts: int = 3,
         created_by_key_id: str | None = None,
+        parent_job_id: str | None = None,
     ) -> dict[str, Any]:
         job_id = _new_id("job")
         now = _utc_now()
         with self._write_tx() as conn:
             conn.execute(
                 """
-                INSERT INTO jobs (id, url, mode, profile_id, wait_for_selector, status, max_attempts, run_after, created_at, created_by_key_id)
-                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
+                INSERT INTO jobs (
+                    id, url, mode, profile_id, wait_for_selector, status,
+                    max_attempts, run_after, created_at, created_by_key_id, parent_job_id
+                )
+                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
                 """,
-                (job_id, url, mode, profile_id, wait_for_selector, max_attempts, now, now, created_by_key_id),
+                (
+                    job_id,
+                    url,
+                    mode,
+                    profile_id,
+                    wait_for_selector,
+                    max_attempts,
+                    now,
+                    now,
+                    created_by_key_id,
+                    parent_job_id,
+                ),
             )
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return dict(row)
@@ -242,19 +344,104 @@ class SqliteJobStore:
                 return None
             return dict(row)
 
-    def list_jobs(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
+    @staticmethod
+    def _build_jobs_filter(
+        status: str | None = None,
+        search: str | None = None,
+        parent_job_id: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if parent_job_id:
+            clauses.append("parent_job_id = ?")
+            params.append(parent_job_id)
+        if search and search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(url LIKE ? OR id LIKE ? OR COALESCE(error_summary, '') LIKE ?)")
+            params.extend([like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
+    def list_jobs(
+        self,
+        limit: int = 50,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = 0,
+        parent_job_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        where_sql, params = self._build_jobs_filter(
+            status=status, search=search, parent_job_id=parent_job_id
+        )
+        safe_offset = max(0, int(offset))
         with self._read_conn() as conn:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM jobs {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (*params, limit, safe_offset),
+            ).fetchall()
             return [dict(r) for r in rows]
+
+    def count_jobs(
+        self,
+        status: str | None = None,
+        search: str | None = None,
+        parent_job_id: str | None = None,
+    ) -> int:
+        where_sql, params = self._build_jobs_filter(
+            status=status, search=search, parent_job_id=parent_job_id
+        )
+        with self._read_conn() as conn:
+            return int(
+                conn.execute(f"SELECT COUNT(*) FROM jobs {where_sql}", params).fetchone()[0]
+            )
+
+    def find_fresh_completed_job(
+        self,
+        url: str,
+        mode: str,
+        profile_id: str | None,
+        wait_for_selector: str | None,
+        max_age_s: int,
+        created_by_key_id: str | None = None,
+        profile_updated_at: str | None = None,
+        now_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        if max_age_s <= 0:
+            return None
+        now_dt = (
+            datetime.fromisoformat(now_iso)
+            if now_iso is not None
+            else datetime.now(timezone.utc)
+        )
+        cutoff = (now_dt - timedelta(seconds=max_age_s)).isoformat()
+        norm_url = _normalize_url(url)
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'completed'
+                  AND mode = ?
+                  AND profile_id IS ?
+                  AND wait_for_selector IS ?
+                  AND created_by_key_id IS ?
+                  AND COALESCE(finished_at, created_at) >= ?
+                ORDER BY COALESCE(finished_at, created_at) DESC
+                LIMIT 25
+                """,
+                (mode, profile_id, wait_for_selector, created_by_key_id, cutoff),
+            ).fetchall()
+        for row in rows:
+            data = dict(row)
+            if _normalize_url(data["url"]) != norm_url:
+                continue
+            finished = data.get("finished_at") or data.get("created_at") or ""
+            if profile_updated_at and finished < profile_updated_at:
+                continue
+            return data
+        return None
 
     def job_stats(self) -> dict[str, Any]:
         with self._read_conn() as conn:
@@ -653,7 +840,9 @@ class SqliteJobStore:
         statuses = ("completed", "failed", "blocked", "cancelled")
         placeholders = ",".join("?" for _ in statuses)
         where_sql = (
-            f"status IN ({placeholders}) AND COALESCE(finished_at, created_at) < ?"
+            f"status IN ({placeholders}) AND COALESCE(finished_at, created_at) < ? "
+            "AND id NOT IN (SELECT baseline_job_id FROM watches WHERE baseline_job_id IS NOT NULL) "
+            "AND id NOT IN (SELECT last_job_id FROM watches WHERE last_job_id IS NOT NULL)"
         )
         params = (*statuses, cutoff)
         with self._write_tx() as conn:
@@ -821,3 +1010,126 @@ class SqliteJobStore:
                 (_utc_now(), key_id),
             )
             return cur.rowcount > 0
+
+    # --- Pull-only watches & structured diffing ---
+    def create_watch(
+        self,
+        name: str,
+        url: str,
+        mode: str = "auto",
+        profile_id: str | None = None,
+        wait_for_selector: str | None = None,
+        baseline_job_id: str | None = None,
+    ) -> dict[str, Any]:
+        watch_id = _new_id("watch")
+        now = _utc_now()
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO watches (
+                    id, name, url, mode, profile_id, wait_for_selector,
+                    baseline_job_id, last_job_id, last_checked_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (watch_id, name, url, mode, profile_id, wait_for_selector, baseline_job_id, baseline_job_id, now),
+            )
+            row = conn.execute("SELECT * FROM watches WHERE id = ?", (watch_id,)).fetchone()
+            return dict(row)
+
+    def get_watch(self, watch_id: str) -> dict[str, Any] | None:
+        with self._read_conn() as conn:
+            row = conn.execute("SELECT * FROM watches WHERE id = ?", (watch_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_watches(self) -> list[dict[str, Any]]:
+        with self._read_conn() as conn:
+            rows = conn.execute("SELECT * FROM watches ORDER BY created_at DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_watch(self, watch_id: str) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute("DELETE FROM watches WHERE id = ?", (watch_id,))
+            return cur.rowcount > 0
+
+    def update_watch_jobs(
+        self,
+        watch_id: str,
+        last_job_id: str,
+        baseline_job_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._write_tx() as conn:
+            if baseline_job_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE watches
+                    SET baseline_job_id = COALESCE(baseline_job_id, ?),
+                        last_job_id = ?,
+                        last_checked_at = ?
+                    WHERE id = ?
+                    """,
+                    (baseline_job_id, last_job_id, now, watch_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE watches SET last_job_id = ?, last_checked_at = ? WHERE id = ?",
+                    (last_job_id, now, watch_id),
+                )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM watches WHERE id = ?", (watch_id,)).fetchone()
+            return dict(row)
+
+    def record_watch_change(
+        self,
+        watch_id: str,
+        previous_job_id: str | None,
+        current_job_id: str,
+        diff: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO watch_changes (watch_id, previous_job_id, current_job_id, diff_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (watch_id, previous_job_id, current_job_id, json.dumps(diff), now),
+            )
+            row = conn.execute("SELECT * FROM watch_changes WHERE id = ?", (cur.lastrowid,)).fetchone()
+            data = dict(row)
+            data["diff"] = json.loads(data.pop("diff_json"))
+            return data
+
+    def list_watch_changes(self, limit: int = 50, watch_id: str | None = None) -> list[dict[str, Any]]:
+        with self._read_conn() as conn:
+            if watch_id:
+                rows = conn.execute(
+                    """
+                    SELECT wc.*, w.name AS watch_name, w.url AS watch_url
+                    FROM watch_changes wc
+                    JOIN watches w ON w.id = wc.watch_id
+                    WHERE wc.watch_id = ?
+                    ORDER BY wc.created_at DESC, wc.id DESC
+                    LIMIT ?
+                    """,
+                    (watch_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT wc.*, w.name AS watch_name, w.url AS watch_url
+                    FROM watch_changes wc
+                    JOIN watches w ON w.id = wc.watch_id
+                    ORDER BY wc.created_at DESC, wc.id DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["diff"] = json.loads(d.pop("diff_json"))
+            out.append(d)
+        return out

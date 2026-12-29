@@ -427,6 +427,7 @@ def test_interfaces_match_concrete_methods():
                 "create_job",
                 "get_job",
                 "list_jobs",
+                "count_jobs",
                 "claim_next_job",
                 "renew_lease",
                 "reclaim_expired_leases",

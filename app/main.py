@@ -6,8 +6,10 @@ import asyncio
 import hmac
 import html as html_lib
 import ipaddress
+import json
 import sqlite3
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
@@ -43,7 +45,7 @@ from app.parser import (
 )
 from app.runner import JobRunner
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
-from app.store import SqliteJobStore
+from app.store import SqliteJobStore, compute_extraction_diff, match_profile_by_url
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -57,6 +59,9 @@ CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
 PROFILE_NOT_FOUND_ERROR = "Profile not found"
 API_KEY_TOUCH_INTERVAL_S = 60.0
 LAB_JOB_PICKER_LIMIT = 100
+MAX_BATCH_URLS = 25
+JOBS_PAGE_SIZE = 50
+AUTO_PROFILE_ID = "auto"
 
 
 class JobCreateRequest(BaseModel):
@@ -64,6 +69,27 @@ class JobCreateRequest(BaseModel):
     mode: str = Field(default="auto", pattern="^(auto|http|dynamic|stealth)$")
     profile_id: str | None = None
     wait_for_selector: str | None = None
+    max_age_s: int | None = Field(default=None, ge=0, le=604800)
+
+
+class JobBatchCreateRequest(BaseModel):
+    urls: list[str] = Field(..., min_length=1, max_length=MAX_BATCH_URLS)
+    mode: str = Field(default="auto", pattern="^(auto|http|dynamic|stealth)$")
+    profile_id: str | None = None
+    wait_for_selector: str | None = None
+    max_age_s: int | None = Field(default=None, ge=0, le=604800)
+
+
+class WatchCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    url: str = Field(..., min_length=1, max_length=4096)
+    mode: str = Field(default="auto", pattern="^(auto|http|dynamic|stealth)$")
+    profile_id: str | None = None
+    wait_for_selector: str | None = None
+
+
+class WatchDiffRequest(BaseModel):
+    current_job_id: str = Field(..., min_length=1, max_length=128)
 
 
 class SelectorSpec(BaseModel):
@@ -353,28 +379,32 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         resp.delete_cookie(SESSION_COOKIE)
         return resp
 
+    async def _resolve_profile(
+        url: str, requested_profile_id: str | None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if not requested_profile_id:
+            return None, None
+        if requested_profile_id == AUTO_PROFILE_ID:
+            profiles = await asyncio.to_thread(store.list_profiles)
+            matched = match_profile_by_url(url, profiles)
+            if matched is None:
+                return None, None
+            return str(matched["id"]), matched
+        profile = await asyncio.to_thread(store.get_profile, requested_profile_id)
+        if profile is None:
+            raise HTTPException(status_code=404, detail=PROFILE_NOT_FOUND_ERROR)
+        return requested_profile_id, profile
+
     # --- REST API v1 ---
     @app.post("/api/v1/jobs", status_code=201)
     async def api_create_job(
         body: JobCreateRequest,
         auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
-    ) -> dict[str, Any]:
+    ) -> Any:
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
-        if (
-            body.profile_id
-            and await asyncio.to_thread(store.get_profile, body.profile_id) is None
-        ):
-            raise HTTPException(status_code=404, detail=PROFILE_NOT_FOUND_ERROR)
-        if auth["role"] == "api_key":
-            active = await asyncio.to_thread(
-                store.count_active_jobs_for_key, auth["id"]
-            )
-            if active >= cfg.max_queued_jobs_per_key:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Per-key queued job limit exceeded",
-                )
+        resolved_profile_id, profile = await _resolve_profile(body.url, body.profile_id)
+        key_id = auth["id"] if auth["role"] == "api_key" else None
         try:
             await async_validate_and_pin_host(
                 body.url,
@@ -383,22 +413,123 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             )
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
+        if body.max_age_s and body.max_age_s > 0:
+            cached = await asyncio.to_thread(
+                store.find_fresh_completed_job,
+                url=body.url,
+                mode=body.mode,
+                profile_id=resolved_profile_id,
+                wait_for_selector=body.wait_for_selector,
+                max_age_s=body.max_age_s,
+                created_by_key_id=key_id,
+                profile_updated_at=profile.get("updated_at") if profile else None,
+            )
+            if cached is not None:
+                return JSONResponse(
+                    status_code=200,
+                    content={**cached, "cache_hit": True},
+                    headers={"X-SiftLab-Cache": "hit"},
+                )
+        if key_id is not None:
+            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
+            if active >= cfg.max_queued_jobs_per_key:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Per-key queued job limit exceeded",
+                )
         return await asyncio.to_thread(
             store.create_job,
             url=body.url,
             mode=body.mode,
-            profile_id=body.profile_id,
+            profile_id=resolved_profile_id,
             wait_for_selector=body.wait_for_selector,
-            created_by_key_id=auth["id"] if auth["role"] == "api_key" else None,
+            created_by_key_id=key_id,
         )
 
+    @app.post("/api/v1/jobs/batch", status_code=201)
+    async def api_create_batch_jobs(
+        body: JobBatchCreateRequest,
+        auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
+    ) -> dict[str, Any]:
+        if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
+            raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
+        key_id = auth["id"] if auth["role"] == "api_key" else None
+        if key_id is not None:
+            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
+            if active + len(body.urls) > cfg.max_queued_jobs_per_key:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Per-key queued job limit exceeded",
+                )
+        # Validate every URL and profile before creating any child job.
+        resolved_targets: list[tuple[str, str | None, dict[str, Any] | None]] = []
+        for raw_url in body.urls:
+            url = raw_url.strip()
+            if not url:
+                raise HTTPException(status_code=400, detail="Batch URL must not be empty")
+            try:
+                await async_validate_and_pin_host(
+                    url,
+                    allow_private=cfg.allow_private_networks,
+                    allowed_ports=cfg.ssrf_allowed_ports,
+                )
+            except SSRFBlockedError as exc:
+                raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
+            resolved_pid, profile = await _resolve_profile(url, body.profile_id)
+            resolved_targets.append((url, resolved_pid, profile))
+        parent_job_id = f"batch_{uuid.uuid4().hex[:16]}"
+        created: list[dict[str, Any]] = []
+        for url, resolved_pid, profile in resolved_targets:
+            if body.max_age_s and body.max_age_s > 0:
+                cached = await asyncio.to_thread(
+                    store.find_fresh_completed_job,
+                    url=url,
+                    mode=body.mode,
+                    profile_id=resolved_pid,
+                    wait_for_selector=body.wait_for_selector,
+                    max_age_s=body.max_age_s,
+                    created_by_key_id=key_id,
+                    profile_updated_at=profile.get("updated_at") if profile else None,
+                )
+                if cached is not None:
+                    created.append({**cached, "cache_hit": True})
+                    continue
+            job = await asyncio.to_thread(
+                store.create_job,
+                url=url,
+                mode=body.mode,
+                profile_id=resolved_pid,
+                wait_for_selector=body.wait_for_selector,
+                created_by_key_id=key_id,
+                parent_job_id=parent_job_id,
+            )
+            created.append(job)
+        return {
+            "parent_job_id": parent_job_id,
+            "count": len(created),
+            "jobs": created,
+        }
+
     @app.get("/api/v1/jobs", dependencies=[Depends(scope_dep("jobs:read"))])
-    async def api_list_jobs(limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
+    async def api_list_jobs(
+        limit: int = 50,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = 0,
+        parent_job_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         if limit < 1:
             raise HTTPException(status_code=400, detail="limit must be positive")
-        return await asyncio.to_thread(
-            store.list_jobs, limit=min(limit, 200), status=status
-        )
+        if offset < 0:
+            raise HTTPException(status_code=400, detail="offset must be non-negative")
+        kwargs: dict[str, Any] = {"limit": min(limit, 200), "status": status}
+        if search is not None:
+            kwargs["search"] = search
+        if offset:
+            kwargs["offset"] = offset
+        if parent_job_id is not None:
+            kwargs["parent_job_id"] = parent_job_id
+        return await asyncio.to_thread(store.list_jobs, **kwargs)
 
     @app.get("/api/v1/stats", dependencies=[Depends(scope_dep("jobs:read"))])
     async def api_stats() -> dict[str, Any]:
@@ -632,18 +763,157 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             raise HTTPException(status_code=404, detail="Key not found")
         return {"revoked": True, "id": key_id}
 
+    # --- Pull-Only Watches & Structured Diffing ---
+    @app.get("/api/v1/watches", dependencies=[Depends(scope_dep("jobs:read"))])
+    async def api_list_watches() -> list[dict[str, Any]]:
+        return await asyncio.to_thread(store.list_watches)
+
+    @app.post("/api/v1/watches", status_code=201, dependencies=[Depends(scope_dep("profiles:write"))])
+    async def api_create_watch(body: WatchCreateRequest) -> dict[str, Any]:
+        resolved_profile_id, _ = await _resolve_profile(body.url, body.profile_id)
+        try:
+            await async_validate_and_pin_host(
+                body.url,
+                allow_private=cfg.allow_private_networks,
+                allowed_ports=cfg.ssrf_allowed_ports,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
+        return await asyncio.to_thread(
+            store.create_watch,
+            name=body.name,
+            url=body.url,
+            mode=body.mode,
+            profile_id=resolved_profile_id,
+            wait_for_selector=body.wait_for_selector,
+        )
+
+    @app.delete("/api/v1/watches/{watch_id}", dependencies=[Depends(scope_dep("profiles:write"))])
+    async def api_delete_watch(watch_id: str) -> dict[str, Any]:
+        if not await asyncio.to_thread(store.delete_watch, watch_id):
+            raise HTTPException(status_code=404, detail="Watch not found")
+        return {"deleted": True, "id": watch_id}
+
+    @app.post("/api/v1/watches/{watch_id}/check", status_code=201)
+    async def api_check_watch(
+        watch_id: str,
+        auth: dict[str, Any] = Depends(scope_dep("jobs:write")),
+    ) -> dict[str, Any]:
+        watch = await asyncio.to_thread(store.get_watch, watch_id)
+        if not watch:
+            raise HTTPException(status_code=404, detail="Watch not found")
+        if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
+            raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
+        try:
+            await async_validate_and_pin_host(
+                watch["url"],
+                allow_private=cfg.allow_private_networks,
+                allowed_ports=cfg.ssrf_allowed_ports,
+            )
+        except SSRFBlockedError as exc:
+            raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
+        key_id = auth["id"] if auth["role"] == "api_key" else None
+        job = await asyncio.to_thread(
+            store.create_job,
+            url=watch["url"],
+            mode=watch["mode"],
+            profile_id=watch["profile_id"],
+            wait_for_selector=watch["wait_for_selector"],
+            created_by_key_id=key_id,
+        )
+        return {"watch_id": watch_id, "job": job}
+
+    @app.post("/api/v1/watches/{watch_id}/diff", dependencies=[Depends(scope_dep("jobs:write"))])
+    async def api_diff_watch(watch_id: str, body: WatchDiffRequest) -> dict[str, Any]:
+        watch = await asyncio.to_thread(store.get_watch, watch_id)
+        if not watch:
+            raise HTTPException(status_code=404, detail="Watch not found")
+        curr_job = await asyncio.to_thread(store.get_job, body.current_job_id)
+        if not curr_job or curr_job["status"] != "completed":
+            raise HTTPException(status_code=400, detail="current_job_id must be a completed job")
+        prev_job_id = watch.get("last_job_id")
+        if not prev_job_id:
+            updated = await asyncio.to_thread(
+                store.update_watch_jobs, watch_id, curr_job["id"], curr_job["id"]
+            )
+            return {"changed": False, "baseline_set": True, "diff": [], "watch": updated}
+        prev_fields, curr_fields = await asyncio.gather(
+            asyncio.to_thread(store.get_extraction_results, prev_job_id),
+            asyncio.to_thread(store.get_extraction_results, curr_job["id"]),
+        )
+        diff = compute_extraction_diff(prev_fields, curr_fields)
+        change = None
+        if diff:
+            change = await asyncio.to_thread(
+                store.record_watch_change, watch_id, prev_job_id, curr_job["id"], diff
+            )
+        updated = await asyncio.to_thread(store.update_watch_jobs, watch_id, curr_job["id"])
+        return {"changed": bool(diff), "diff": diff, "change": change, "watch": updated}
+
+    @app.get("/api/v1/changes", dependencies=[Depends(scope_dep("jobs:read"))])
+    async def api_list_changes(limit: int = 50, watch_id: str | None = None) -> list[dict[str, Any]]:
+        if limit < 1:
+            raise HTTPException(status_code=400, detail="limit must be positive")
+        return await asyncio.to_thread(
+            store.list_watch_changes, limit=min(limit, 200), watch_id=watch_id
+        )
+
+    @app.get("/api/v1/changes/feed.atom", dependencies=[Depends(scope_dep("jobs:read"))])
+    async def api_changes_atom(limit: int = 50) -> Response:
+        changes = await asyncio.to_thread(store.list_watch_changes, limit=min(max(limit, 1), 100))
+        updated = html_lib.escape(changes[0]["created_at"]) if changes else "1970-01-01T00:00:00+00:00"
+        entries: list[str] = []
+        for ch in changes:
+            title = html_lib.escape(f"{ch['watch_name']} ({len(ch['diff'])} field change(s))")
+            link = html_lib.escape(f"/jobs/{ch['current_job_id']}")
+            summary = html_lib.escape(json.dumps(ch["diff"]))
+            entries.append(
+                f"  <entry><id>urn:siftlab:change:{ch['id']}</id>"
+                f"<title>{title}</title><updated>{html_lib.escape(ch['created_at'])}</updated>"
+                f"<link href=\"{link}\"/><summary>{summary}</summary></entry>"
+            )
+        xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+            '  <id>urn:siftlab:changes</id>\n'
+            '  <title>SiftLab Watch Changes</title>\n'
+            f'  <updated>{updated}</updated>\n'
+            + "\n".join(entries)
+            + "\n</feed>\n"
+        )
+        return Response(content=xml, media_type="application/atom+xml; charset=utf-8")
+
     # --- Dark-Slate HTMX Web UI ---
     @app.get("/", response_class=HTMLResponse)
     @app.get("/jobs", response_class=HTMLResponse)
-    async def ui_jobs(request: Request) -> Response:
+    async def ui_jobs(
+        request: Request,
+        status: str = "",
+        search: str = "",
+        page: int = 1,
+    ) -> Response:
         if not is_admin(request):
             return RedirectResponse("/login", status_code=303)
+        safe_page = max(1, page)
+        offset = (safe_page - 1) * JOBS_PAGE_SIZE
+        status_filter = status.strip() or None
+        search_filter = search.strip() or None
         bw = await browser_client.health()
-        stats, jobs, profiles = await asyncio.gather(
+        stats, jobs, total_jobs, profiles = await asyncio.gather(
             asyncio.to_thread(store.job_stats),
-            asyncio.to_thread(store.list_jobs, limit=50),
+            asyncio.to_thread(
+                store.list_jobs,
+                limit=JOBS_PAGE_SIZE,
+                status=status_filter,
+                search=search_filter,
+                offset=offset,
+            ),
+            asyncio.to_thread(
+                store.count_jobs, status=status_filter, search=search_filter
+            ),
             asyncio.to_thread(store.list_profiles),
         )
+        total_pages = max(1, (total_jobs + JOBS_PAGE_SIZE - 1) // JOBS_PAGE_SIZE)
         return templates.TemplateResponse(
             request,
             "jobs.html",
@@ -654,6 +924,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "stats": stats,
                 "jobs": jobs,
                 "profiles": profiles,
+                "filter_status": status.strip(),
+                "filter_search": search.strip(),
+                "page": safe_page,
+                "total_pages": total_pages,
+                "total_jobs": total_jobs,
             },
         )
 
@@ -673,14 +948,18 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "<div class='text-rose-400 text-sm p-2'>Invalid fetch mode.</div>",
                 status_code=400,
             )
-        if (
-            profile_id
-            and await asyncio.to_thread(store.get_profile, profile_id) is None
-        ):
-            return HTMLResponse(
-                f"<div class='text-rose-400 text-sm p-2'>{PROFILE_NOT_FOUND_ERROR}</div>",
-                status_code=404,
-            )
+        resolved_profile_id: str | None = None
+        if profile_id == AUTO_PROFILE_ID:
+            profiles = await asyncio.to_thread(store.list_profiles)
+            matched = match_profile_by_url(url, profiles)
+            resolved_profile_id = str(matched["id"]) if matched else None
+        elif profile_id:
+            if await asyncio.to_thread(store.get_profile, profile_id) is None:
+                return HTMLResponse(
+                    f"<div class='text-rose-400 text-sm p-2'>{PROFILE_NOT_FOUND_ERROR}</div>",
+                    status_code=404,
+                )
+            resolved_profile_id = profile_id
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             return HTMLResponse(
                 f"<div class='text-rose-400 text-sm p-2'>{DISK_LOW_ERROR}</div>",
@@ -699,7 +978,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             store.create_job,
             url=url,
             mode=mode,
-            profile_id=profile_id or None,
+            profile_id=resolved_profile_id,
             wait_for_selector=wait_for_selector.strip() or None,
         )
         return RedirectResponse(f"/jobs/{job['id']}", status_code=303)
@@ -725,6 +1004,14 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
         raw_html_slice = cast(tuple[bytes, int, bool] | None, raw_slice)
         raw_html = raw_html_slice[0].decode("utf-8", errors="replace") if raw_html_slice else ""
+        metadata: dict[str, Any] | None = None
+        if json_text:
+            try:
+                parsed_json = json.loads(json_text)
+                if isinstance(parsed_json, dict) and isinstance(parsed_json.get("metadata"), dict):
+                    metadata = parsed_json["metadata"]
+            except ValueError:
+                metadata = None
         return templates.TemplateResponse(
             request,
             "job_detail.html",
@@ -736,6 +1023,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "attempts": attempts,
                 "fields": fields,
                 "items": items,
+                "metadata": metadata,
                 "markdown": markdown or "",
                 "json_text": json_text or "",
                 "csv_text": csv_text or "",
@@ -768,6 +1056,29 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "bw_status": bw.get("status", "unavailable"),
                 "jobs": jobs,
                 "selected_job": selected_job,
+                "profiles": profiles,
+            },
+        )
+
+    @app.get("/changes", response_class=HTMLResponse)
+    async def ui_changes(request: Request) -> Response:
+        if not is_admin(request):
+            return RedirectResponse("/login", status_code=303)
+        bw = await browser_client.health()
+        watches, changes, profiles = await asyncio.gather(
+            asyncio.to_thread(store.list_watches),
+            asyncio.to_thread(store.list_watch_changes, limit=50),
+            asyncio.to_thread(store.list_profiles),
+        )
+        return templates.TemplateResponse(
+            request,
+            "changes.html",
+            {
+                "active_nav": "changes",
+                "version": __version__,
+                "bw_status": bw.get("status", "unavailable"),
+                "watches": watches,
+                "changes": changes,
                 "profiles": profiles,
             },
         )

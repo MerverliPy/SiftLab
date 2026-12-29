@@ -96,6 +96,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "profile_id": {"type": ["string", "null"]},
                 "wait_for_selector": {"type": ["string", "null"]},
+                "max_age_s": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                    "maximum": 604800,
+                },
                 "poll_timeout_s": {
                     "type": "number",
                     "default": DEFAULT_POLL_TIMEOUT_S,
@@ -449,6 +454,7 @@ class SiftLabMcpServer:
         mode = arguments.get("mode") or DEFAULT_MODE
         profile_id = arguments.get("profile_id")
         wait_for_selector = arguments.get("wait_for_selector")
+        max_age_s = arguments.get("max_age_s")
         poll_timeout_s = arguments.get("poll_timeout_s", DEFAULT_POLL_TIMEOUT_S)
         if (
             isinstance(poll_timeout_s, bool)
@@ -469,6 +475,10 @@ class SiftLabMcpServer:
             job_request["profile_id"] = profile_id
         if wait_for_selector is not None:
             job_request["wait_for_selector"] = wait_for_selector
+        if max_age_s is not None:
+            if isinstance(max_age_s, bool) or not isinstance(max_age_s, int) or max_age_s < 0:
+                raise ToolError("Invalid max_age_s; must be a non-negative integer")
+            job_request["max_age_s"] = max_age_s
 
         created = self._request_json(
             "POST", "/api/v1/jobs", json_body=job_request

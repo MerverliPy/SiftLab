@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+{% block title %}Changes & Watches — SiftLab{% endblock %}
+{% block content %}
+<div class="bg-panel border border-line rounded-lg p-5 mb-5">
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <div>
+      <h1 class="text-lg font-semibold text-white">Pull-Only Watches</h1>
+      <p class="text-xs text-slate-400">Pin baseline snapshots against DB retention and record structured field diffs between runs.</p>
+    </div>
+    <a href="/api/v1/changes/feed.atom" class="px-3 py-1.5 rounded bg-card border border-line hover:border-accent text-xs font-mono text-accent">Atom Feed</a>
+  </div>
+
+  <div class="grid md:grid-cols-5 gap-2 mb-4">
+    <input id="watch-name" placeholder="Watch name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input id="watch-url" type="url" placeholder="https://example.com/product" class="md:col-span-2 px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <select id="watch-profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+      <option value="">No profile</option>
+      <option value="auto">Auto-match URL</option>
+      {% for p in profiles %}
+      <option value="{{ p.id }}">{{ p.name }}</option>
+      {% endfor %}
+    </select>
+    <button type="button" onclick="createWatch()" class="px-3 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">Add Watch</button>
+  </div>
+
+  <div class="space-y-2">
+    {% for w in watches %}
+    <div class="bg-canvas border border-line rounded-md p-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="text-sm font-medium text-white">{{ w.name }}</div>
+        <div class="text-xs font-mono text-accent truncate">{{ w.url }}</div>
+        <div class="text-xs text-slate-400 font-mono">
+          baseline: {{ w.baseline_job_id or "—" }} · last: {{ w.last_job_id or "—" }}
+        </div>
+      </div>
+      <div class="flex gap-2">
+        <button type="button" onclick="checkWatch({{ w.id | tojson }})" class="px-2.5 py-1 rounded bg-card border border-line hover:border-accent text-xs text-white">Check Now</button>
+        <button type="button" onclick="deleteWatch({{ w.id | tojson }})" class="px-2.5 py-1 rounded bg-rose-950 border border-rose-700/60 text-rose-200 text-xs hover:bg-rose-900">Delete</button>
+      </div>
+    </div>
+    {% else %}
+    <div class="text-xs text-slate-400">No watches configured yet.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<div class="bg-panel border border-line rounded-lg p-5">
+  <h2 class="text-sm font-semibold text-white mb-3">Change Inbox</h2>
+  <div class="space-y-3">
+    {% for c in changes %}
+    <div class="bg-canvas border border-line rounded-md p-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <div class="text-xs text-white font-medium">{{ c.watch_name }} <span class="text-slate-400 font-mono">{{ c.created_at }}</span></div>
+        <a href="/jobs/{{ c.current_job_id }}" class="text-xs font-mono text-accent hover:underline">Job {{ c.current_job_id }}</a>
+      </div>
+      <div class="space-y-1 text-xs font-mono">
+        {% for d in c.diff %}
+        <div>
+          <span class="px-1.5 py-0.5 rounded {% if d.kind == 'added' %}bg-emerald-950 text-emerald-300{% elif d.kind == 'removed' %}bg-rose-950 text-rose-300{% else %}bg-amber-950 text-amber-300{% endif %}">{{ d.kind }}</span>
+          <span class="text-accent">{{ d.field }}</span>:
+          <span class="text-slate-400">{{ d.before if d.before is not none else "—" }}</span> →
+          <span class="text-white">{{ d.after if d.after is not none else "—" }}</span>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% else %}
+    <div class="text-xs text-slate-400">No field changes recorded yet.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<script>
+  async function createWatch() {
+    const name = document.getElementById('watch-name').value.trim();
+    const url = document.getElementById('watch-url').value.trim();
+    const profileId = document.getElementById('watch-profile').value || null;
+    if (!name || !url) return alert('Enter watch name and URL');
+    const res = await fetch('/api/v1/watches', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ name, url, profile_id: profileId })
+    });
+    if (res.ok) location.reload();
+    else alert((await res.json()).detail || 'Failed to create watch');
+  }
+  async function checkWatch(watchId) {
+    const res = await fetch('/api/v1/watches/' + encodeURIComponent(watchId) + '/check', { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      window.location.href = '/jobs/' + encodeURIComponent(data.job.id);
+    } else {
+      alert((await res.json()).detail || 'Failed to enqueue watch check');
+    }
+  }
+  async function deleteWatch(watchId) {
+    const res = await fetch('/api/v1/watches/' + encodeURIComponent(watchId), { method: 'DELETE' });
+    if (res.ok) location.reload();
+    else alert((await res.json()).detail || 'Failed to delete watch');
+  }
+</script>
+{% endblock %}

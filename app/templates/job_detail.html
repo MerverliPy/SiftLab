@@ -110,6 +110,49 @@
 </div>
 {% endif %}
 
+{% if metadata and (metadata.canonical_url or metadata.open_graph or metadata.json_ld) %}
+<div class="bg-panel border border-line rounded-lg p-5 mb-5" id="embedded-metadata">
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <h2 class="text-xs uppercase tracking-wider text-slate-400">Embedded Metadata</h2>
+    {% if metadata.truncated %}
+    <span class="px-2 py-0.5 rounded-full text-xs bg-amber-950 text-amber-300 border border-amber-700/50">truncated</span>
+    {% endif %}
+  </div>
+  {% if metadata.canonical_url %}
+  <div class="text-xs mb-3">
+    <span class="text-slate-400 mr-2">Canonical URL:</span>
+    <span class="font-mono text-accent break-all">{{ metadata.canonical_url }}</span>
+  </div>
+  {% endif %}
+  {% if metadata.open_graph %}
+  <div class="mb-3 overflow-auto">
+    <table class="w-full text-xs">
+      <thead class="text-slate-400 border-b border-line">
+        <tr>
+          <th class="text-left py-1.5 pr-3">Meta Key</th>
+          <th class="text-left py-1.5">Value</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-line">
+        {% for k, v in metadata.open_graph.items() %}
+        <tr>
+          <td class="py-1.5 pr-3 font-mono text-accent whitespace-nowrap">{{ k }}</td>
+          <td class="py-1.5 text-slate-200 break-all">{{ v }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if metadata.json_ld %}
+  <div>
+    <div class="text-xs text-slate-400 mb-1.5">JSON-LD ({{ metadata.json_ld|length }} block{{ 's' if metadata.json_ld|length != 1 else '' }})</div>
+    <pre class="text-xs font-mono text-emerald-300 whitespace-pre-wrap max-h-64 overflow-auto bg-canvas border border-line rounded p-3">{{ metadata.json_ld | tojson(indent=2) }}</pre>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
 <div class="bg-panel border border-line rounded-lg p-4" id="artifact-viewer">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
     <div class="flex flex-wrap items-center gap-2" role="tablist" aria-label="Job artifacts">

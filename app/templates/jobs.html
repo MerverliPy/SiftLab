@@ -31,6 +31,7 @@
   </select>
   <select name="profile_id" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
     <option value="">No profile</option>
+    <option value="auto">Auto-match URL pattern</option>
     {% for p in profiles %}
       <option value="{{ p.id }}">{{ p.name }}</option>
     {% endfor %}
@@ -42,8 +43,24 @@
   </button>
 </form>
 
+<form method="get" action="/jobs" class="flex flex-wrap gap-2 items-center mb-3">
+  <input type="text" name="search" value="{{ filter_search or '' }}" placeholder="Search URL, job ID, or error..."
+    class="flex-1 min-w-[200px] px-3 py-1.5 rounded-md bg-panel border border-line text-xs font-mono text-white focus:outline-none focus:border-accent" />
+  <select name="status" class="px-3 py-1.5 rounded-md bg-panel border border-line text-xs text-white">
+    <option value="">All statuses</option>
+    {% for st in ['queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'] %}
+    <option value="{{ st }}" {% if filter_status == st %}selected{% endif %}>{{ st }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit" class="px-3 py-1.5 rounded-md bg-card border border-line hover:border-accent text-xs text-white">Filter</button>
+  {% if filter_search or filter_status %}
+  <a href="/jobs" class="text-xs text-slate-400 hover:text-white px-2">Clear</a>
+  {% endif %}
+  <span class="ml-auto text-xs text-slate-400 font-mono">{{ total_jobs }} job{{ 's' if total_jobs != 1 else '' }}</span>
+</form>
+
 <div class="bg-panel border border-line rounded-lg overflow-hidden"
-     {% if stats.active > 0 %}hx-get="/jobs" hx-trigger="every 2s" hx-select="main" hx-target="main" hx-swap="outerHTML"{% endif %}>
+     {% if stats.active > 0 and not filter_search and not filter_status and page == 1 %}hx-get="/jobs" hx-trigger="every 2s" hx-select="main" hx-target="main" hx-swap="outerHTML"{% endif %}>
   <table class="w-full text-sm">
     <thead class="bg-card text-slate-300 text-xs uppercase">
       <tr>
@@ -86,4 +103,17 @@
     </tbody>
   </table>
 </div>
+{% if total_pages and total_pages > 1 %}
+<div class="flex items-center justify-between mt-3 text-xs text-slate-400">
+  <span>Page {{ page }} of {{ total_pages }}</span>
+  <div class="flex gap-2">
+    {% if page > 1 %}
+    <a href="/jobs?page={{ page - 1 }}{% if filter_status %}&status={{ filter_status | urlencode }}{% endif %}{% if filter_search %}&search={{ filter_search | urlencode }}{% endif %}" class="px-3 py-1 rounded bg-panel border border-line hover:border-accent text-white">Previous</a>
+    {% endif %}
+    {% if page < total_pages %}
+    <a href="/jobs?page={{ page + 1 }}{% if filter_status %}&status={{ filter_status | urlencode }}{% endif %}{% if filter_search %}&search={{ filter_search | urlencode }}{% endif %}" class="px-3 py-1 rounded bg-panel border border-line hover:border-accent text-white">Next</a>
+    {% endif %}
+  </div>
+</div>
+{% endif %}
 {% endblock %}

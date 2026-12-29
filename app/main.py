@@ -1004,10 +1004,11 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
         raw_html_slice = cast(tuple[bytes, int, bool] | None, raw_slice)
         raw_html = raw_html_slice[0].decode("utf-8", errors="replace") if raw_html_slice else ""
+        json_text_str = cast(str | None, json_text)
         metadata: dict[str, Any] | None = None
-        if json_text:
+        if json_text_str:
             try:
-                parsed_json = json.loads(json_text)
+                parsed_json = json.loads(json_text_str)
                 if isinstance(parsed_json, dict) and isinstance(parsed_json.get("metadata"), dict):
                     metadata = parsed_json["metadata"]
             except ValueError:
@@ -1025,7 +1026,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "items": items,
                 "metadata": metadata,
                 "markdown": markdown or "",
-                "json_text": json_text or "",
+                "json_text": json_text_str or "",
                 "csv_text": csv_text or "",
                 "raw_html": raw_html,
             },

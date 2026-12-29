@@ -541,4 +541,10 @@ def test_ui_lab_patch_preserves_description_updates_state_and_catches_errors(tmp
     assert "LAB_PROFILES" in save_fn
 
 
+def test_conftest_isolates_tmp_path_from_small_host_tmp(tmp_path: Path) -> None:
+    artifacts = FileArtifactStore(tmp_path / "artifacts")
+    assert artifacts.has_free_space(5_368_709_120) is True
+
+
+
 

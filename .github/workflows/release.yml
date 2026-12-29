@@ -6,15 +6,14 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -31,11 +30,14 @@ jobs:
 
   build-and-release:
     needs: test
+    permissions:
+      contents: write
+      packages: write
     # Default: ubuntu-latest (free for public repos, linux/amd64).
     # Optional: switch to [self-hosted, linux, x64, siftlab-builder] ONLY for trusted tag pushes.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Extract version tag
         id: meta

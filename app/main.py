@@ -31,7 +31,6 @@ from app.auth import (
     generate_api_key,
     has_scope,
     hash_api_key,
-    verify_session_token,
 )
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
@@ -204,10 +203,28 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+    deny_networks = []
+    for raw_cidr in cfg.internal_deny_cidrs:
+        try:
+            deny_networks.append(ipaddress.ip_network(raw_cidr, strict=False))
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid SIFTLAB_INTERNAL_DENY_CIDRS entry: {raw_cidr!r}"
+            ) from exc
+
+    @app.middleware("http")
+    async def internal_deny_middleware(request: Request, call_next: Any) -> Response:
+        if deny_networks and request.client:
+            try:
+                peer = ipaddress.ip_address(request.client.host)
+            except ValueError:
+                peer = None
+            if peer is not None and any(peer in network for network in deny_networks):
+                return JSONResponse({"detail": "Forbidden"}, status_code=403)
+        return await call_next(request)
+
     login_failures: dict[str, deque[float]] = defaultdict(deque)
     app.state.login_failures = login_failures
-    revoked_session_jtis: dict[str, int] = {}
-    app.state.revoked_session_jtis = revoked_session_jtis
     api_key_touch_times: dict[str, float] = {}
 
     def _is_trusted_proxy(request: Request) -> bool:
@@ -251,29 +268,42 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         )
         host = (forwarded_host or request.headers.get("host") or "").split(",", 1)[0].strip().lower()
         if not host:
-            return
+            raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
+        expected_scheme = "https" if _is_https_request(request) else "http"
         sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
         if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
             raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
+        evidence = bool(sec_fetch_site)
         origin = request.headers.get("origin")
         if origin:
-            if urlsplit(origin).netloc.lower() != host:
+            parsed_origin = urlsplit(origin)
+            if (
+                parsed_origin.scheme.lower() != expected_scheme
+                or parsed_origin.netloc.lower() != host
+            ):
                 raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
-            return
+            evidence = True
         referer = request.headers.get("referer")
         if referer:
-            if urlsplit(referer).netloc.lower() != host:
+            parsed_referer = urlsplit(referer)
+            if (
+                parsed_referer.scheme.lower() != expected_scheme
+                or parsed_referer.netloc.lower() != host
+            ):
                 raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
+            evidence = True
+        if not evidence:
+            raise HTTPException(status_code=403, detail=CROSS_ORIGIN_ERROR)
 
-    def is_admin(request: Request) -> bool:
-        return verify_session_token(
-            request.cookies.get(SESSION_COOKIE),
-            cfg.session_secret,
-            revoked_jtis=revoked_session_jtis,
-        )
+    async def is_admin(request: Request) -> bool:
+        parsed = extract_session_jti(request.cookies.get(SESSION_COOKIE), cfg.session_secret)
+        if parsed is None:
+            return False
+        jti, _expires = parsed
+        return not await asyncio.to_thread(store.is_session_jti_revoked, jti)
 
-    def require_admin_ui(request: Request) -> None:
-        if not is_admin(request):
+    async def require_admin_ui(request: Request) -> None:
+        if not await is_admin(request):
             raise HTTPException(status_code=401, detail="Admin session required")
         _check_csrf_origin(request)
 
@@ -282,7 +312,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         required_scope: str,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        if is_admin(request):
+        if await is_admin(request):
             _check_csrf_origin(request)
             return {"role": "admin", "scopes": list(VALID_SCOPES)}
         if authorization and authorization.lower().startswith("bearer "):
@@ -336,7 +366,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
     # --- Auth Web Routes ---
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request) -> Response:
-        if is_admin(request):
+        if await is_admin(request):
             return RedirectResponse("/", status_code=303)
         return templates.TemplateResponse(request, "login.html", {"error": None})
 
@@ -383,20 +413,12 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.post("/logout")
     async def logout(request: Request) -> RedirectResponse:
-        if is_admin(request):
+        if await is_admin(request):
             _check_csrf_origin(request)
             token_jti = extract_session_jti(request.cookies.get(SESSION_COOKIE), cfg.session_secret)
             if token_jti is not None:
                 jti, expires = token_jti
-                now_ts = int(time.time())
-                for old_jti, old_exp in list(revoked_session_jtis.items()):
-                    if old_exp <= now_ts:
-                        revoked_session_jtis.pop(old_jti, None)
-                if len(revoked_session_jtis) >= 1024:
-                    oldest = next(iter(revoked_session_jtis), None)
-                    if oldest is not None:
-                        revoked_session_jtis.pop(oldest, None)
-                revoked_session_jtis[jti] = expires
+                await asyncio.to_thread(store.revoke_session_jti, jti, expires)
         resp = RedirectResponse("/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE)
         return resp
@@ -914,7 +936,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         search: str = "",
         page: int = 1,
     ) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         safe_page = max(1, page)
         offset = (safe_page - 1) * JOBS_PAGE_SIZE
@@ -962,7 +984,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         profile_id: str = Form(""),
         wait_for_selector: str = Form(""),
     ) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         _check_csrf_origin(request)
         if mode not in VALID_MODES:
@@ -1007,7 +1029,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse)
     async def ui_job_detail(request: Request, job_id: str) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         job = await asyncio.to_thread(store.get_job, job_id)
         if not job:
@@ -1056,7 +1078,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/lab", response_class=HTMLResponse)
     async def ui_lab(request: Request, job_id: str = "") -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
         jobs, profiles = await asyncio.gather(
@@ -1085,7 +1107,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/changes", response_class=HTMLResponse)
     async def ui_changes(request: Request) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
         watches, changes, profiles = await asyncio.gather(
@@ -1108,7 +1130,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/profiles", response_class=HTMLResponse)
     async def ui_profiles(request: Request) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw = await browser_client.health()
         profiles = await asyncio.to_thread(store.list_profiles)
@@ -1125,7 +1147,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
 
     @app.get("/settings", response_class=HTMLResponse)
     async def ui_settings(request: Request) -> Response:
-        if not is_admin(request):
+        if not await is_admin(request):
             return RedirectResponse("/login", status_code=303)
         bw, keys, disk = await asyncio.gather(
             browser_client.health(),

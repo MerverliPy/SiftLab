@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from concurrent.futures import ProcessPoolExecutor
@@ -34,6 +35,7 @@ from app.ssrf_proxy import (
 from app.store import SqliteJobStore
 
 CANCELLED_BY_USER_ERROR = "Cancelled by user"
+logger = logging.getLogger("siftlab.runner")
 
 
 def _has_missing_required_selector(
@@ -231,7 +233,9 @@ class JobRunner:
         self._lease_renew_interval_s = max(5.0, settings.lease_duration_s / 3.0)
 
     async def start(self) -> None:
-        await asyncio.to_thread(self.store.reclaim_expired_leases)
+        reclaimed = await asyncio.to_thread(self.store.reclaim_expired_leases)
+        if reclaimed:
+            logger.warning("Reclaimed %d expired job lease(s) at startup", reclaimed)
         self._pool = ProcessPoolExecutor(max_workers=self.settings.process_pool_workers)
         self._stop_event.clear()
         self._task = asyncio.create_task(self._loop())
@@ -255,7 +259,9 @@ class JobRunner:
     async def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                await asyncio.to_thread(self.store.reclaim_expired_leases)
+                reclaimed = await asyncio.to_thread(self.store.reclaim_expired_leases)
+                if reclaimed:
+                    logger.warning("Reclaimed %d expired job lease(s)", reclaimed)
                 now = time.monotonic()
                 if self._last_sweep is None or (now - self._last_sweep) > 86400:
                     await asyncio.to_thread(
@@ -266,6 +272,7 @@ class JobRunner:
                         self.store.sweep_expired_jobs,
                         self.settings.job_retention_days,
                     )
+                    await asyncio.to_thread(self.store.sweep_expired_revoked_sessions)
                     async with self._adaptive_write_lock:
                         profiles = await asyncio.to_thread(self.store.list_profiles)
                         valid_profile_ids = {p["id"] for p in profiles}
@@ -300,6 +307,7 @@ class JobRunner:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                logger.warning("Runner loop iteration failed", exc_info=True)
                 await asyncio.sleep(self.settings.poll_interval_s)
 
     async def _is_cancelled(self, job_id: str) -> bool:
@@ -580,6 +588,10 @@ class JobRunner:
                 self.artifacts.has_free_space, self.settings.min_free_disk_bytes
             )
             if not has_space:
+                logger.warning(
+                    "Disk space below min_free_disk_bytes=%d; sweeping expired artifacts",
+                    self.settings.min_free_disk_bytes,
+                )
                 await asyncio.to_thread(
                     self.artifacts.sweep_expired,
                     self.settings.artifact_retention_days,
@@ -588,6 +600,11 @@ class JobRunner:
                     self.artifacts.has_free_space, self.settings.min_free_disk_bytes
                 )
             if not has_space:
+                logger.warning(
+                    "Disk space still below min_free_disk_bytes=%d after sweep; failing job %s",
+                    self.settings.min_free_disk_bytes,
+                    job_id,
+                )
                 await asyncio.to_thread(
                     self.store.finish_job,
                     job_id,

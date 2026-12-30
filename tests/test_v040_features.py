@@ -42,6 +42,7 @@ def _make_settings(tmp_path: Path, **overrides) -> Settings:
 def _login(client: TestClient) -> None:
     r = client.post("/login", data={"password": "test-password"}, follow_redirects=False)
     assert r.status_code == 303
+    client.headers["Origin"] = "http://testserver"
 
 
 def _make_api_key(store: SqliteJobStore, name: str, scopes: list[str]) -> str:

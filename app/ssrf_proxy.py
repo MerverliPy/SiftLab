@@ -19,6 +19,22 @@ from urllib.parse import urlsplit
 
 logger = logging.getLogger("siftlab.ssrf_proxy")
 
+
+def _redact_target_for_log(target: str) -> str:
+    """Strip credentials, query, and fragment from proxy targets before logging."""
+    try:
+        parsed = urlsplit(target if "://" in target else f"http://{target}")
+        hostname = parsed.hostname or ""
+        host = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"{host}:{port}" if port else host
+        return f"{parsed.scheme or 'http'}://{netloc}{parsed.path or ''}"
+    except ValueError:
+        return "<invalid-target>"
+
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
@@ -392,7 +408,11 @@ class SSRFEgressProxy:
                     allowed_ports=self.allowed_ports,
                 )
             except SSRFBlockedError as exc:
-                logger.warning("SSRF proxy blocked target %r: %s", target, exc)
+                logger.warning(
+                    "SSRF proxy blocked target %r: %s",
+                    _redact_target_for_log(target),
+                    exc,
+                )
                 await self._send_error(
                     writer,
                     403,

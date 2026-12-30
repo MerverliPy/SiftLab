@@ -64,6 +64,7 @@ def test_admin_login_ui_and_scoped_api_keys(tmp_path: Path):
     ok = client.post("/login", data={"password": "test-password"}, follow_redirects=False)
     assert ok.status_code == 303
     assert "siftlab_session" in client.cookies
+    client.headers["Origin"] = "http://testserver"
 
     # UI pages render cleanly
     for route in ["/", "/jobs", "/lab", "/profiles", "/settings"]:
@@ -102,6 +103,7 @@ def test_selector_lab_snapshot_reparse_and_artifacts(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     resp = client.post(
         "/api/v1/lab/test",
@@ -133,6 +135,7 @@ def test_auth_status_split_401_vs_403(tmp_path: Path):
 
     # Create keys through the admin UI endpoint.
     assert client.post("/login", data={"password": "test-password"}).status_code in (200, 303)
+    client.headers["Origin"] = "http://testserver"
     read_key = client.post(
         "/api/v1/keys", data={"name": "reader", "scopes": ["jobs:read"]}
     ).json()
@@ -165,6 +168,7 @@ def test_per_key_queue_cap_429_and_admin_exempt(tmp_path: Path):
     client = TestClient(app)
 
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
     key_resp = client.post(
         "/api/v1/keys", data={"name": "writer", "scopes": ["jobs:write", "jobs:read"]}
     )
@@ -188,6 +192,7 @@ def test_profile_get_and_partial_patch(tmp_path: Path):
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     selectors = [
         {"name": "title", "selector": "h1", "type": "css", "adaptive": True, "required": True}
@@ -335,6 +340,7 @@ def test_lab_test_supports_item_selector_multi_row(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
     resp = client.post(
         "/api/v1/lab/test",
         json={
@@ -418,6 +424,7 @@ def test_api_create_job_returns_507_when_disk_low(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(FileArtifactStore, "has_free_space", fake_has_free_space, raising=False)
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     resp = client.post(
         "/api/v1/jobs",
@@ -452,6 +459,7 @@ def test_ui_create_job_returns_507_html_when_disk_low(tmp_path: Path, monkeypatc
         follow_redirects=False,
     )
     assert login.status_code == 303
+    client.headers["Origin"] = "http://testserver"
 
     resp = client.post(
         "/ui/jobs",
@@ -478,6 +486,7 @@ def test_stats_endpoint_requires_auth_and_returns_telemetry_disk_and_proxy(tmp_p
     ).status_code == 401
 
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
     key_resp = client.post(
         "/api/v1/keys", data={"name": "stats-reader", "scopes": ["jobs:read"]}
     )
@@ -638,6 +647,7 @@ def test_delete_profile_removes_adaptive_fingerprint_file(tmp_path: Path):
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     created = client.post(
         "/api/v1/profiles",
@@ -665,6 +675,7 @@ def test_profile_and_lab_api_accept_valid_attr_and_reject_invalid_attr(tmp_path:
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     created = client.post(
         "/api/v1/profiles",
@@ -742,6 +753,7 @@ def test_lab_test_returns_embedded_metadata(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
     resp = client.post(
         "/api/v1/lab/test",
         json={
@@ -767,6 +779,7 @@ def test_ui_create_job_persists_wait_for_selector(tmp_path: Path, monkeypatch):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     jobs_page = client.get("/jobs")
     assert jobs_page.status_code == 200

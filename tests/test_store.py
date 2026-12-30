@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -249,6 +250,46 @@ def test_migrate_v020_is_idempotent_on_legacy_db(tmp_path: Path):
     assert "idx_results_job_row" in indexes
     assert legacy_row == (0, "Hello")
     assert legacy_prof == (None, "css")
+
+    check = sqlite3.connect(db_path)
+    try:
+        tables = {
+            r[0]
+            for r in check.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+    finally:
+        check.close()
+    assert "revoked_sessions" in tables
+
+
+def test_revoked_sessions_persist_and_sweep_expired(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+
+    now = int(time.time())
+    store.revoke_session_jti("jti-live", now + 3600)
+    store.revoke_session_jti("jti-expired", now - 10)
+
+    assert store.is_session_jti_revoked("jti-live") is True
+    assert store.is_session_jti_revoked("jti-expired") is False
+    assert store.is_session_jti_revoked("jti-unknown") is False
+
+    reopened = SqliteJobStore(db_path)
+    reopened.initialize()
+    assert reopened.is_session_jti_revoked("jti-live") is True
+
+    assert reopened.sweep_expired_revoked_sessions(now_ts=now) == 1
+    assert reopened.is_session_jti_revoked("jti-live") is True
+
+    check = sqlite3.connect(db_path)
+    try:
+        rows = check.execute("SELECT jti FROM revoked_sessions").fetchall()
+    finally:
+        check.close()
+    assert rows == [("jti-live",)]
 
 
 def test_save_and_get_extraction_records_repeating_rows(tmp_path: Path):

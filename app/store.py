@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import sqlite3
+import time
 import uuid
 from collections import Counter
 from contextlib import contextmanager
@@ -289,6 +290,14 @@ class SqliteJobStore:
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_watch_changes_created ON watch_changes(created_at DESC)"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS revoked_sessions (
+                jti TEXT PRIMARY KEY,
+                expires_at INTEGER NOT NULL
+            )
+            """
         )
 
     def create_job(
@@ -1010,6 +1019,32 @@ class SqliteJobStore:
                 (_utc_now(), key_id),
             )
             return cur.rowcount > 0
+
+    # --- Persistent admin session revocations ---
+    def revoke_session_jti(self, jti: str, expires_at: int) -> None:
+        with self._write_tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO revoked_sessions (jti, expires_at) VALUES (?, ?)",
+                (jti, expires_at),
+            )
+
+    def is_session_jti_revoked(self, jti: str) -> bool:
+        now_epoch = int(time.time())
+        with self._read_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM revoked_sessions WHERE jti = ? AND expires_at > ?",
+                (jti, now_epoch),
+            ).fetchone()
+            return row is not None
+
+    def sweep_expired_revoked_sessions(self, now_ts: int | None = None) -> int:
+        cutoff = int(time.time()) if now_ts is None else int(now_ts)
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM revoked_sessions WHERE expires_at <= ?",
+                (cutoff,),
+            )
+            return int(cur.rowcount)
 
     # --- Pull-only watches & structured diffing ---
     def create_watch(

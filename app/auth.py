@@ -40,7 +40,7 @@ def create_session_token(secret: str, ttl_seconds: int = 86400 * 7) -> str:
     return base64.urlsafe_b64encode(payload).decode("ascii") + "." + base64.urlsafe_b64encode(sig).decode("ascii")
 
 
-def _decode_verified_session(token: str | None, secret: str) -> tuple[str, int, str | None] | None:
+def _decode_verified_session(token: str | None, secret: str) -> tuple[str, int, str] | None:
     if not token or "." not in token:
         return None
     b64_payload, b64_sig = token.split(".", 1)
@@ -54,13 +54,12 @@ def _decode_verified_session(token: str | None, secret: str) -> tuple[str, int, 
         return None
     try:
         parts = payload.decode("utf-8").split(":")
-        if len(parts) == 2:
-            role, expires_str = parts
-            return role, int(expires_str), None
-        if len(parts) == 3:
-            role, expires_str, jti = parts
-            return role, int(expires_str), jti
-        return None
+        if len(parts) != 3:
+            return None
+        role, expires_str, jti = parts
+        if not jti:
+            return None
+        return role, int(expires_str), jti
     except Exception:
         return None
 
@@ -86,6 +85,6 @@ def verify_session_token(
     role, expires, jti = parsed
     if role != "admin" or expires <= int(time.time()):
         return False
-    if jti and revoked_jtis and jti in revoked_jtis:
+    if revoked_jtis and jti in revoked_jtis:
         return False
     return True

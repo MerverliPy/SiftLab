@@ -250,6 +250,7 @@ def test_lab_test_returns_422_on_invalid_selector_syntax(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     bad_css = client.post(
         "/api/v1/lab/test",
@@ -432,6 +433,44 @@ async def test_runner_retention_sweep_also_sweeps_expired_jobs(tmp_path: Path, m
     assert all(tid != loop_thread for tid in store_threads)
     assert artifact_retention[0] == settings.artifact_retention_days
     assert store_retention[0] == 17
+
+
+async def test_runner_retention_sweep_also_sweeps_expired_revoked_sessions(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+
+    real_monotonic = runner_module.time.monotonic
+    t0 = real_monotonic()
+    monkeypatch.setattr(
+        runner_module.time,
+        "monotonic",
+        lambda: 42.0 + (real_monotonic() - t0),
+    )
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    swept = asyncio.Event()
+    sweep_threads: list[int] = []
+
+    def fake_session_sweep(now_ts: int | None = None) -> int:
+        sweep_threads.append(threading.get_ident())
+        loop.call_soon_threadsafe(swept.set)
+        return 0
+
+    monkeypatch.setattr(store, "sweep_expired_revoked_sessions", fake_session_sweep)
+    await runner.start()
+    try:
+        await asyncio.wait_for(swept.wait(), timeout=2.0)
+    finally:
+        await runner.stop()
+
+    assert sweep_threads
+    assert all(tid != loop_thread for tid in sweep_threads)
 
 
 async def test_runner_offloads_sqlite_store_calls_off_event_loop(tmp_path: Path, monkeypatch):

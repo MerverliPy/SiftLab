@@ -96,6 +96,7 @@ def test_lab_test_api_rejects_path_traversal_profile_key(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     resp = client.post(
         "/api/v1/lab/test",
@@ -115,6 +116,7 @@ def test_ui_create_job_escapes_ssrf_error_and_validates_mode(tmp_path: Path):
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     xss_resp = client.post(
         "/ui/jobs",
@@ -163,6 +165,7 @@ def test_api_and_ui_reject_nonexistent_profile_id(tmp_path: Path):
     app = create_app(cfg, start_background=False)
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     api_resp = client.post(
         "/api/v1/jobs",
@@ -183,6 +186,7 @@ def test_create_profile_only_maps_integrity_error_to_409(tmp_path: Path, monkeyp
     app = create_app(cfg, start_background=False)
     client = TestClient(app, raise_server_exceptions=False)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     ok = client.post("/api/v1/profiles", json={"name": "dup-test", "selectors": []})
     assert ok.status_code == 201
@@ -439,6 +443,7 @@ def test_lab_test_auto_save_requires_profiles_write_scope(tmp_path: Path):
 
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
 
     lab_page = client.get(f"/lab?job_id={job['id']}")
     assert lab_page.status_code == 200
@@ -497,7 +502,12 @@ def test_admin_logout_revokes_session_token_jti(tmp_path: Path):
     assert cookie_val
 
     assert client.get("/api/v1/jobs").status_code == 200
-    assert client.post("/logout", follow_redirects=False).status_code == 303
+    assert (
+        client.post(
+            "/logout", headers={"Origin": "http://testserver"}, follow_redirects=False
+        ).status_code
+        == 303
+    )
 
     # Replaying the logged-out session cookie must be rejected
     replay = TestClient(app)
@@ -524,6 +534,126 @@ def test_csrf_blocks_cross_site_sec_fetch_site(tmp_path: Path):
         headers={"Sec-Fetch-Site": "same-origin"},
     )
     assert same_origin.status_code == 201
+
+
+def test_internal_deny_cidr_blocks_8000_requests_from_worker_subnet(tmp_path: Path):
+    cfg = _make_settings(tmp_path, internal_deny_cidrs=("172.28.240.0/24",))
+    app = create_app(cfg, start_background=False)
+
+    denied = TestClient(app, client=("172.28.240.9", 50000))
+    assert denied.get("/health").status_code == 403
+
+    allowed = TestClient(app, client=("127.0.0.1", 50000))
+    assert allowed.get("/health").status_code == 200
+
+
+def test_internal_deny_cidrs_default_empty_and_csv_parsing(monkeypatch):
+    monkeypatch.delenv("SIFTLAB_INTERNAL_DENY_CIDRS", raising=False)
+    monkeypatch.delenv("SSRF_PROXY_TOKEN", raising=False)
+    monkeypatch.delenv("SSRF_PROXY_HOST", raising=False)
+    monkeypatch.delenv("SIFTLAB_STRICT_SECRETS", raising=False)
+    monkeypatch.setenv("SIFTLAB_ADMIN_PASSWORD", "real-random-secret-value-123456")
+    monkeypatch.setenv("SIFTLAB_SESSION_SECRET", "real-random-secret-value-123456")
+    monkeypatch.setenv("INTERNAL_WORKER_TOKEN", "real-random-token-value-123456")
+    assert Settings.from_env().internal_deny_cidrs == ()
+    monkeypatch.setenv("SIFTLAB_INTERNAL_DENY_CIDRS", "172.28.240.0/24,10.0.0.0/8")
+    assert Settings.from_env().internal_deny_cidrs == ("172.28.240.0/24", "10.0.0.0/8")
+
+
+def test_compose_pins_internal_subnet_and_denies_it_on_app():
+    compose_text = (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "172.28.240.0/24" in compose_text
+    assert "SIFTLAB_INTERNAL_DENY_CIDRS=172.28.240.0/24" in compose_text
+
+
+def test_session_revocation_persists_across_app_restart(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    cookie_val = client.cookies.get("siftlab_session")
+    assert cookie_val
+    assert (
+        client.post(
+            "/logout", headers={"Origin": "http://testserver"}, follow_redirects=False
+        ).status_code
+        == 303
+    )
+
+    restarted = create_app(cfg, start_background=False)
+    replay = TestClient(restarted)
+    replay.cookies.set("siftlab_session", cookie_val)
+    assert replay.get("/api/v1/jobs").status_code == 401
+
+
+def test_legacy_two_part_session_token_is_rejected(tmp_path: Path):
+    import base64
+    import hashlib
+    import hmac
+    import time
+
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    expires = int(time.time()) + 3600
+    payload = f"admin:{expires}".encode("utf-8")
+    sig = hmac.new(cfg.session_secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    legacy = base64.urlsafe_b64encode(payload).decode("ascii") + "." + base64.urlsafe_b64encode(sig).decode("ascii")
+
+    client = TestClient(app)
+    client.cookies.set("siftlab_session", legacy)
+    assert client.get("/api/v1/jobs").status_code == 401
+
+
+def test_csrf_rejects_cookie_post_without_any_origin_evidence(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    missing = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com", "mode": "http"},
+    )
+    assert missing.status_code == 403
+
+    missing_logout = client.post("/logout", follow_redirects=False)
+    assert missing_logout.status_code == 403
+
+
+def test_csrf_rejects_origin_scheme_mismatch(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+
+    mismatch = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com", "mode": "http"},
+        headers={"Origin": "https://testserver"},
+    )
+    assert mismatch.status_code == 403
+
+
+def test_csrf_bearer_requests_remain_exempt_from_origin_evidence(tmp_path: Path):
+    cfg = _make_settings(tmp_path)
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"}, headers={"Origin": "http://testserver"})
+    created = client.post(
+        "/api/v1/keys",
+        data={"name": "bearer-key", "scopes": ["jobs:read", "jobs:write"]},
+        headers={"Origin": "http://testserver"},
+    )
+    assert created.status_code == 201
+    raw_key = created.json()["raw_key"]
+    client.cookies.clear()
+
+    bearer = client.post(
+        "/api/v1/jobs",
+        json={"url": "https://example.com", "mode": "http"},
+        headers={"Authorization": f"Bearer {raw_key}"},
+    )
+    assert bearer.status_code == 201
 
 
 def _set_real_secret_env(monkeypatch) -> None:

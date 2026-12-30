@@ -2,6 +2,29 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- **Jobs Search, Filtering & Pagination (`app/store.py`, `app/main.py`, `app/templates/jobs.html`):** Added `search`, `offset`, and `parent_job_id` filters plus `count_jobs()` across `GET /api/v1/jobs` and `/jobs` UI, with validation (`400` on negative `offset`).
+- **Response Cache (`max_age_s`) & MCP Forwarding (`app/main.py`, `mcp_server/server.py`):** `POST /api/v1/jobs` and `siftlab_scrape` accept optional `max_age_s` (`0..604800`) to reuse recent completed jobs isolated per API key (returning `200` with `X-SiftLab-Cache: hit` and `"cache_hit": true`).
+- **Batch Job Submission (`POST /api/v1/jobs/batch`):** Submits multiple URLs atomically as child jobs linked by `parent_job_id`, validating all URLs against SSRF rules before inserting any row.
+- **Profile Auto-Routing (`profile_id: "auto"`):** Matches submitted URLs against saved `target_url_pattern` rules via `match_profile_by_url()` (exact > longest prefix wildcard > shortest wildcard).
+- **Change-Tracking Watches & Atom Feed (`app/store.py`, `app/main.py`, `app/templates/changes.html`):** Added `watches` and `watch_changes` tables, `/api/v1/watches` + `/api/v1/watches/{id}/diff` endpoints (`compute_extraction_diff`), baseline-job protection from DB retention pruning, `/changes` UI, and `/api/v1/changes/feed.atom`.
+- **UI Polish (`app/templates/job_detail.html`, `app/templates/lab.html`):** Added embedded metadata panel (`canonical_url`, OpenGraph, JSON-LD) on `/jobs/{id}` and a structured row-based selector editor synchronized with JSON in Selector Lab.
+
+### Security
+- **SSRF Transition CIDR Hardening & Error Sanitization (`app/ssrf_proxy.py`):** Blocked `0.0.0.0/8`, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`) transition ranges, and sanitized `502 Bad Gateway` responses to omit upstream exception details.
+- **Session `jti` Revocation & CSRF Hardening (`app/auth.py`, `app/main.py`):** Embedded per-session `jti` nonces in signed admin session cookies with logout revocation tracking and strengthened CSRF checks.
+- **Container & CI Least-Privilege Hardening (`docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`):** Hardened `siftlab-browser` with `read_only: true`, `tmpfs` (`/tmp`, `/var/tmp`, `/run`), `cap_drop: [ALL]`, and `no-new-privileges:true`; decoupled `SSRF_PROXY_TOKEN` with `INTERNAL_WORKER_TOKEN` fallback; and scoped `ci.yml` to `permissions: contents: read`.
+
+### Fixed
+- **CI & Sandbox Test Isolation (`app/main.py`, `tests/conftest.py`, `.github/workflows/`):** Narrowed `json_text` typing for `mypy`, bumped GitHub Actions (`checkout`, `setup-python`) to Node 24 (`v7`), and isolated `app.artifacts.shutil.disk_usage` in `tests/conftest.py` so `pytest` passes in constrained `/tmp` containers without relaxing `app/config.py`'s 5 GiB production default.
+
+### Upgrade / Deploy Notes
+- Additive SQLite tables (`watches`, `watch_changes`) are created automatically via `CREATE TABLE IF NOT EXISTS`; zero breaking schema migrations.
+- Recommended: set a dedicated `SSRF_PROXY_TOKEN` in `.env` distinct from `INTERNAL_WORKER_TOKEN` (if unset, `docker-compose.yml` falls back to `INTERNAL_WORKER_TOKEN`).
+- Rollback to `v0.3.0` requires only re-pinning `SIFTLAB_VERSION=v0.3.0` and running `docker compose up -d`.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

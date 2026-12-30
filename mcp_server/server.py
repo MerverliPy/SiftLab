@@ -16,7 +16,7 @@ import httpx
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "siftlab"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 LOG_PREFIX = "[siftlab-mcp]"
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "blocked", "cancelled"})

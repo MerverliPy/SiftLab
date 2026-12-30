@@ -618,3 +618,22 @@ async def test_proxy_releases_slots_after_403_431_502(monkeypatch):
         assert proxy.stats()["rejected_431"] == 1
     finally:
         await proxy.stop()
+
+
+def test_proxy_rejects_nonloopback_bind_without_token():
+    with pytest.raises(ValueError, match="proxy_token"):
+        SSRFEgressProxy(host="0.0.0.0", port=0)
+    with pytest.raises(ValueError, match="proxy_token"):
+        SSRFEgressProxy(host="192.168.1.10", port=0)
+
+
+def test_proxy_allows_nonloopback_bind_with_token_and_explicit_override():
+    proxy = SSRFEgressProxy(host="0.0.0.0", port=0, proxy_token="secret-tok")
+    assert proxy.stats()["active_connections"] == 0
+    override = SSRFEgressProxy(host="0.0.0.0", port=0, allow_unauthenticated=True)
+    assert override.stats()["active_connections"] == 0
+
+
+def test_proxy_allows_loopback_bind_without_token():
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0)
+    assert proxy.stats()["active_connections"] == 0

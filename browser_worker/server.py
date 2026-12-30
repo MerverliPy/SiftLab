@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import os
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import JSONResponse
@@ -33,7 +34,9 @@ def _rss_mb() -> float:
 
 
 DEV_WORKER_TOKEN = "dev-worker-token-change-me"
+DEV_SSRF_PROXY_TOKEN = "dev-ssrf-proxy-token-change-me"
 PLACEHOLDER_SECRET_PREFIX = "change-me-"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 def _validate_worker_token(token: str) -> str:
@@ -50,14 +53,43 @@ def _validate_worker_token(token: str) -> str:
     return token
 
 
+def _validate_ssrf_proxy_token() -> None:
+    """Fail closed when an egress proxy is configured without a usable token."""
+    proxy_url = (os.getenv("SSRF_EGRESS_PROXY") or "").strip()
+    if not proxy_url:
+        return
+    strict = os.getenv("SIFTLAB_STRICT_SECRETS", "").strip().lower() in {"1", "true", "yes", "on"}
+    token = (os.getenv("SSRF_PROXY_TOKEN") or "").strip()
+    if token.lower().startswith(PLACEHOLDER_SECRET_PREFIX):
+        raise ValueError(
+            "SSRF_PROXY_TOKEN uses an insecure placeholder value; generate a strong secret."
+        )
+    proxy_host = (urlsplit(proxy_url).hostname or "").lower()
+    token_required = strict or proxy_host not in LOOPBACK_HOSTS
+    if token_required and (not token or token == DEV_SSRF_PROXY_TOKEN):
+        raise ValueError(
+            "SSRF_PROXY_TOKEN must be explicitly configured when SSRF_EGRESS_PROXY points "
+            "to a non-loopback proxy or SIFTLAB_STRICT_SECRETS=true."
+        )
+
+
 def create_worker_app(
     worker_token: str | None = None,
     max_browsers: int | None = None,
     fetch_runner: Callable[..., Awaitable[dict[str, Any]]] | None = None,
+    ssrf_proxy_token: str | None = None,
 ) -> FastAPI:
     expected_token = _validate_worker_token(
         worker_token if worker_token is not None else os.getenv("INTERNAL_WORKER_TOKEN", DEV_WORKER_TOKEN)
     )
+    if ssrf_proxy_token is not None:
+        cleaned = ssrf_proxy_token.strip()
+        if cleaned.lower().startswith(PLACEHOLDER_SECRET_PREFIX):
+            raise ValueError(
+                "SSRF_PROXY_TOKEN uses an insecure placeholder value; generate a strong secret."
+            )
+    else:
+        _validate_ssrf_proxy_token()
     cap = max_browsers if max_browsers is not None else max(1, int(os.getenv("BROWSER_CONCURRENCY", "2")))
     default_max_bytes = max(1024, int(os.getenv("MAX_BROWSER_RESPONSE_BYTES", "10485760")))
     registry = SubprocessRegistry()

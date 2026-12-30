@@ -11,7 +11,8 @@ services:
       - SIFTLAB_DATA_DIR=/data
       - BROWSER_WORKER_URL=http://browser-worker:8001
       - SSRF_PROXY_HOST=0.0.0.0
-      - SSRF_PROXY_TOKEN=${SSRF_PROXY_TOKEN:-${INTERNAL_WORKER_TOKEN}}
+      - SSRF_PROXY_TOKEN=${SSRF_PROXY_TOKEN}
+      - SIFTLAB_INTERNAL_DENY_CIDRS=172.28.240.0/24
     volumes:
       - siftlab-data:/data
     ports:
@@ -50,7 +51,7 @@ services:
       - BROWSER_CONCURRENCY=${BROWSER_CONCURRENCY:-2}
       - MAX_BROWSER_RESPONSE_BYTES=${MAX_BROWSER_RESPONSE_BYTES:-10485760}
       - SSRF_EGRESS_PROXY=http://siftlab-app:8899
-      - SSRF_PROXY_TOKEN=${SSRF_PROXY_TOKEN:-${INTERNAL_WORKER_TOKEN}}
+      - SSRF_PROXY_TOKEN=${SSRF_PROXY_TOKEN}
     # Zero /data mount, zero host ports, isolated internal network only
     mem_limit: ${BROWSER_MEM_LIMIT:-4g}
     shm_size: ${BROWSER_SHM_SIZE:-1g}
@@ -71,3 +72,6 @@ networks:
   siftlab-internal:
     driver: bridge
     internal: true
+    ipam:
+      config:
+        - subnet: 172.28.240.0/24

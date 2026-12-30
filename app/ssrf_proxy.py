@@ -11,10 +11,15 @@ import asyncio
 import base64
 import hmac
 import ipaddress
+import logging
 import socket
 from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import urlsplit
+
+logger = logging.getLogger("siftlab.ssrf_proxy")
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 TAILSCALE_CGNAT = ipaddress.ip_network("100.64.0.0/10")
 BLOCKED_V4_NETWORKS = (
@@ -232,7 +237,13 @@ class SSRFEgressProxy:
         max_header_bytes: int = 65536,
         allowed_ports: frozenset[int] | None = None,
         proxy_token: str | None = None,
+        allow_unauthenticated: bool = False,
     ) -> None:
+        if host not in LOOPBACK_HOSTS and not proxy_token and not allow_unauthenticated:
+            raise ValueError(
+                "proxy_token is required when binding the SSRF egress proxy to a "
+                "non-loopback host; pass allow_unauthenticated=True only for tests."
+            )
         self.host = host
         self._requested_port = port
         self.port = port
@@ -381,6 +392,7 @@ class SSRFEgressProxy:
                     allowed_ports=self.allowed_ports,
                 )
             except SSRFBlockedError as exc:
+                logger.warning("SSRF proxy blocked target %r: %s", target, exc)
                 await self._send_error(
                     writer,
                     403,

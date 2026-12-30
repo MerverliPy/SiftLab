@@ -200,21 +200,58 @@ class SubprocessRegistry:
                     return bytes(buf), True
                 buf.extend(chunk)
 
+        async def _read_stderr_tail(stream: asyncio.StreamReader | None, limit: int = 65536) -> bytes:
+            """Drain stderr to EOF, retaining only the trailing ``limit`` bytes.
+
+            Chromium can emit unbounded diagnostics; stopping at the cap would
+            fill the OS pipe buffer and block the child in ``write(2)``.
+            """
+            if stream is None:
+                return b""
+            buf = bytearray()
+            while True:
+                chunk = await stream.read(65536)
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) > limit:
+                    excess = len(buf) + len(chunk) - limit
+                    if excess < len(buf):
+                        del buf[:excess]
+                    else:
+                        buf.clear()
+                    room = limit - len(buf)
+                    if room > 0:
+                        buf.extend(chunk[-room:])
+                else:
+                    buf.extend(chunk)
+            return bytes(buf)
+
         async def _communicate_bounded() -> tuple[bytes, bytes, bool]:
             if proc.stdin is not None:
                 proc.stdin.write(payload)
                 await proc.stdin.drain()
                 proc.stdin.close()
             stdout_task = asyncio.create_task(_read_bounded(proc.stdout, stdout_limit))
-            stderr_task = asyncio.create_task(_read_bounded(proc.stderr, 65536))
-            stdout_data, exceeded = await stdout_task
+            stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr, 65536))
+            try:
+                stdout_data, exceeded = await stdout_task
+            except asyncio.CancelledError:
+                stdout_task.cancel()
+                stderr_task.cancel()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+                raise
             if exceeded:
                 _kill_process_group(proc)
                 stderr_task.cancel()
                 await asyncio.gather(stderr_task, return_exceptions=True)
                 await proc.wait()
                 return b"", b"", True
-            stderr_data, _ = await stderr_task
+            try:
+                stderr_data = await stderr_task
+            except asyncio.CancelledError:
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
+                raise
             await proc.wait()
             return stdout_data, stderr_data, False
 

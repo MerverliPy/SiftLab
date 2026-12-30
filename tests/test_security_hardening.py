@@ -526,3 +526,63 @@ def test_csrf_blocks_cross_site_sec_fetch_site(tmp_path: Path):
     assert same_origin.status_code == 201
 
 
+def _set_real_secret_env(monkeypatch) -> None:
+    monkeypatch.setenv("SIFTLAB_ADMIN_PASSWORD", "real-random-secret-value-123456")
+    monkeypatch.setenv("SIFTLAB_SESSION_SECRET", "real-random-secret-value-123456")
+    monkeypatch.setenv("INTERNAL_WORKER_TOKEN", "real-random-token-value-123456")
+    monkeypatch.delenv("SSRF_PROXY_TOKEN", raising=False)
+    monkeypatch.delenv("SSRF_PROXY_HOST", raising=False)
+    monkeypatch.delenv("SIFTLAB_STRICT_SECRETS", raising=False)
+
+
+def test_settings_rejects_ssrf_proxy_token_placeholder_even_when_not_strict(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SSRF_PROXY_TOKEN", "change-me-run-openssl-rand-hex-32")
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        Settings.from_env()
+
+
+def test_settings_allows_missing_ssrf_proxy_token_on_loopback_when_not_strict(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SSRF_PROXY_HOST", "127.0.0.1")
+    settings = Settings.from_env()
+    assert settings.ssrf_proxy_token is None
+
+
+def test_settings_rejects_missing_ssrf_proxy_token_when_strict(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SIFTLAB_STRICT_SECRETS", "true")
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        Settings.from_env()
+
+
+def test_settings_rejects_dev_ssrf_proxy_token_when_strict(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SIFTLAB_STRICT_SECRETS", "true")
+    monkeypatch.setenv("SSRF_PROXY_TOKEN", "dev-ssrf-proxy-token-change-me")
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        Settings.from_env()
+
+
+def test_settings_rejects_missing_ssrf_proxy_token_on_nonloopback_host(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SSRF_PROXY_HOST", "0.0.0.0")
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        Settings.from_env()
+
+
+def test_settings_accepts_explicit_ssrf_proxy_token_on_nonloopback_host(monkeypatch):
+    _set_real_secret_env(monkeypatch)
+    monkeypatch.setenv("SSRF_PROXY_HOST", "0.0.0.0")
+    monkeypatch.setenv("SSRF_PROXY_TOKEN", "real-random-ssrf-token-value-123456")
+    settings = Settings.from_env()
+    assert settings.ssrf_proxy_token == "real-random-ssrf-token-value-123456"
+    assert settings.ssrf_proxy_host == "0.0.0.0"
+
+
+def test_compose_requires_explicit_ssrf_proxy_token_without_worker_token_fallback():
+    compose_text = (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "${SSRF_PROXY_TOKEN:-${INTERNAL_WORKER_TOKEN}}" not in compose_text
+    assert compose_text.count("${SSRF_PROXY_TOKEN}") == 2
+
+

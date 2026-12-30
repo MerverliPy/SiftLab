@@ -10,7 +10,9 @@ from pathlib import Path
 DEV_ADMIN_PASSWORD = "dev-admin-password"
 DEV_SESSION_SECRET = "dev-session-secret-change-me"
 DEV_WORKER_TOKEN = "dev-worker-token-change-me"
+DEV_SSRF_PROXY_TOKEN = "dev-ssrf-proxy-token-change-me"
 PLACEHOLDER_SECRET_PREFIX = "change-me-"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 DEFAULT_SSRF_ALLOWED_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
 DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
 
@@ -83,6 +85,7 @@ class Settings:
     max_queued_jobs_per_key: int = 50
     ssrf_pipe_idle_timeout_s: float = 60.0
     max_extract_items: int = 500
+    internal_deny_cidrs: tuple[str, ...] = ()
     ssrf_proxy_max_connections: int = 64
     ssrf_proxy_max_conns_per_host: int = 16
     ssrf_proxy_max_headers: int = 100
@@ -138,6 +141,25 @@ class Settings:
             DEV_WORKER_TOKEN,
             strict=strict_secrets,
         )
+        ssrf_proxy_host = os.getenv("SSRF_PROXY_HOST", "127.0.0.1")
+        ssrf_proxy_token_raw = (os.getenv("SSRF_PROXY_TOKEN") or "").strip()
+        if ssrf_proxy_token_raw.lower().startswith(PLACEHOLDER_SECRET_PREFIX):
+            raise ValueError(
+                "SSRF_PROXY_TOKEN uses an insecure placeholder value; generate a strong secret."
+            )
+        ssrf_proxy_token_required = strict_secrets or ssrf_proxy_host not in LOOPBACK_HOSTS
+        if ssrf_proxy_token_required:
+            if not ssrf_proxy_token_raw:
+                raise ValueError(
+                    "SSRF_PROXY_TOKEN must be explicitly configured when "
+                    "SIFTLAB_STRICT_SECRETS=true or SSRF_PROXY_HOST is non-loopback."
+                )
+            if ssrf_proxy_token_raw == DEV_SSRF_PROXY_TOKEN:
+                raise ValueError(
+                    "SSRF_PROXY_TOKEN must be explicitly configured when "
+                    "SIFTLAB_STRICT_SECRETS=true or SSRF_PROXY_HOST is non-loopback."
+                )
+        ssrf_proxy_token = ssrf_proxy_token_raw or None
         return cls(
             data_dir=Path(os.getenv("SIFTLAB_DATA_DIR", "./data")),
             admin_password=admin_password,
@@ -149,9 +171,9 @@ class Settings:
             app_http_timeout_s=app_timeout,
             worker_hard_deadline_s=worker_deadline,
             allow_private_networks=_env_bool("SIFTLAB_ALLOW_PRIVATE_NETWORKS", False),
-            ssrf_proxy_host=os.getenv("SSRF_PROXY_HOST", "127.0.0.1"),
+            ssrf_proxy_host=ssrf_proxy_host,
             ssrf_proxy_port=int(os.getenv("SSRF_PROXY_PORT", "8899")),
-            ssrf_proxy_token=(os.getenv("SSRF_PROXY_TOKEN") or "").strip() or None,
+            ssrf_proxy_token=ssrf_proxy_token,
             artifact_retention_days=max(1, int(os.getenv("ARTIFACT_RETENTION_DAYS", "30"))),
             job_retention_days=max(0, int(os.getenv("JOB_RETENTION_DAYS", "90"))),
             lease_duration_s=max(30, int(os.getenv("LEASE_DURATION_S", "90"))),
@@ -162,6 +184,7 @@ class Settings:
             max_queued_jobs_per_key=max(1, int(os.getenv("MAX_QUEUED_JOBS_PER_KEY", "50"))),
             ssrf_pipe_idle_timeout_s=max(1.0, float(os.getenv("SSRF_PIPE_IDLE_TIMEOUT_S", "60"))),
             max_extract_items=max(1, int(os.getenv("MAX_EXTRACT_ITEMS", "500"))),
+            internal_deny_cidrs=_env_csv("SIFTLAB_INTERNAL_DENY_CIDRS", ()),
             ssrf_proxy_max_connections=max(1, int(os.getenv("SSRF_PROXY_MAX_CONNECTIONS", "64"))),
             ssrf_proxy_max_conns_per_host=max(1, int(os.getenv("SSRF_PROXY_MAX_CONNS_PER_HOST", "16"))),
             ssrf_proxy_max_headers=max(1, int(os.getenv("SSRF_PROXY_MAX_HEADERS", "100"))),

@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 
 from app.browser_client import HttpBrowserClient
 from browser_worker.server import create_worker_app
-from browser_worker.worker_proc import compute_child_timeouts
+import browser_worker.worker_proc as worker_proc_module
+from browser_worker.worker_proc import SubprocessRegistry, compute_child_timeouts
 
 
 def test_worker_rejects_missing_or_wrong_token():
@@ -97,3 +98,58 @@ async def test_browser_client_enforces_deadline_margin():
         worker_hard_deadline_s=45,
     )
     assert client.worker_hard_deadline_s < client.app_http_timeout_s
+
+
+def test_worker_app_rejects_ssrf_token_placeholder_when_egress_proxy_configured(monkeypatch):
+    monkeypatch.setenv("SSRF_EGRESS_PROXY", "http://siftlab-app:8899")
+    monkeypatch.setenv("SSRF_PROXY_TOKEN", "change-me-run-openssl-rand-hex-32")
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        create_worker_app(worker_token="secret-tok")
+
+
+def test_worker_app_requires_ssrf_token_for_remote_proxy(monkeypatch):
+    monkeypatch.setenv("SSRF_EGRESS_PROXY", "http://siftlab-app:8899")
+    monkeypatch.delenv("SSRF_PROXY_TOKEN", raising=False)
+    monkeypatch.delenv("SIFTLAB_STRICT_SECRETS", raising=False)
+    with pytest.raises(ValueError, match="SSRF_PROXY_TOKEN"):
+        create_worker_app(worker_token="secret-tok")
+
+
+def test_worker_app_accepts_valid_ssrf_token_for_remote_proxy(monkeypatch):
+    monkeypatch.setenv("SSRF_EGRESS_PROXY", "http://siftlab-app:8899")
+    monkeypatch.setenv("SSRF_PROXY_TOKEN", "real-random-ssrf-token-value-123456")
+    app = create_worker_app(worker_token="secret-tok")
+    assert app is not None
+
+
+def test_worker_app_allows_missing_ssrf_token_without_egress_proxy(monkeypatch):
+    monkeypatch.delenv("SSRF_EGRESS_PROXY", raising=False)
+    monkeypatch.delenv("SSRF_PROXY_TOKEN", raising=False)
+    app = create_worker_app(worker_token="secret-tok")
+    assert app is not None
+
+
+@pytest.mark.asyncio
+async def test_run_fetch_drains_oversized_stderr_without_deadlocking_child(monkeypatch):
+    noisy_child_script = (
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "for _ in range(5):\n"
+        "    sys.stderr.write('E' * 65536)\n"
+        "    sys.stderr.flush()\n"
+        "out = {'ok': True, 'status_code': 200, 'final_url': 'https://example.com/noisy', 'html': '<html><body>ok</body></html>', 'duration_ms': 1}\n"
+        "sys.stdout.write(json.dumps(out))\n"
+    )
+    monkeypatch.setattr(worker_proc_module, "_CHILD_SCRIPT", noisy_child_script)
+    reg = SubprocessRegistry()
+    res = await asyncio.wait_for(
+        reg.run_fetch(
+            job_id="job_noisy",
+            url="https://example.com/noisy",
+            tier="dynamic",
+            deadline_ms=10000,
+        ),
+        timeout=20,
+    )
+    assert res["ok"] is True
+    assert res["html"] == "<html><body>ok</body></html>"

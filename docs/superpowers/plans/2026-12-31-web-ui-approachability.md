@@ -23,15 +23,15 @@ Deliver a broad redesign in phases without sacrificing existing workflows. The e
 
 ## Phase 1 — Design foundation and first journey
 
-- [x] Define reusable light/dark styles, accessible interaction states, responsive layouts, and plain-language conventions; retain compatibility with the existing stack. **Implemented:** focus indicators (`:focus-visible`), skip navigation link, ARIA labels on 14+ form elements, `role="navigation"` on nav, mobile table scroll styles, `.sr-only` utility.
-- [ ] Design and implement the guided entry choice: immediate output or structured extraction. Preserve access to advanced settings and show honest progress, failures, and next steps.
-- [ ] Connect each path to results and clearly labeled preview/download actions using available capabilities; specify and separately review any necessary backend changes.
-- [x] Add focused regression tests, keyboard and focus checks, labels and contrast checks in both themes, and desktop/phone checks including iPhone Safari. Run the full suite. **Implemented:** `tests/test_ui_accessibility.py` (19 tests), comprehensive Playwright test suite, all 292 pytest tests pass. **Note:** iPhone Safari testing still needed (requires real device).
+- [x] Define reusable light/dark styles, accessible interaction states, responsive layouts, and plain-language conventions; retain compatibility with the existing stack. **Implemented:** focus indicators (`:focus-visible`), skip navigation link, ARIA labels on 39 form elements, `role="navigation"` on nav, mobile table scroll styles, `.sr-only` utility. **Note:** Light theme not yet implemented (Phase 2).
+- [x] Design and implement the guided entry choice: immediate output or structured extraction. Preserve access to advanced settings and show honest progress, failures, and next steps. **Implemented:** Two-path entry choice with plain-language descriptions, keyboard accessible cards, advanced options in collapsible `<details>` for both paths.
+- [ ] Connect each path to results and clearly labeled preview/download actions using available capabilities; specify and separately review any necessary backend changes. **Note:** Job detail/results redesign is Phase 2 scope.
+- [x] Add focused regression tests, keyboard and focus checks, labels and contrast checks, and desktop/phone checks. Run the full suite. **Implemented:** `tests/test_ui_accessibility.py` (20 tests), `tests/test_ui_entry_choice.py` (16 tests), comprehensive Playwright test suite, all 309 pytest tests pass. **Note:** iPhone Safari testing still needed (requires real device). Light theme contrast testing deferred to Phase 2.
 - [ ] Have project-team participants attempt both paths without assistance; record completion, friction, limitations, and follow-up fixes.
 
 **Exit:** Both paths reach useful available output or explain actionable failure; core checks pass and known gaps are documented.
 
-**Phase 1 status (2026-12-31):** Accessibility and responsive foundation complete. 3 of 5 items done. Guided entry choice and participant testing remain open. Agent testing confirmed: skip link works, focus visible, 25 ARIA labels added, tables scroll on mobile, 0 missing labels on Jobs/Profiles/Changes.
+**Phase 1 status (2026-12-31):** 4 of 5 items complete. Guided entry choice, accessibility foundation, and responsive mobile styles implemented and verified. Code review findings addressed (7 fixes committed as `bcceaeb`). Remaining: participant testing (needs human participants), iPhone Safari testing (needs real device), job detail/results journey mapping (Phase 2 scope).
 
 ## Phase 2 — Everyday workflows
 

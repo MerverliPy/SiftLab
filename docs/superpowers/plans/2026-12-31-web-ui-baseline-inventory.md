@@ -99,18 +99,37 @@ A Playwright-driven agent tested the SiftLab web UI against a local instance (v0
 | No visible focus indicator | High | `focus_visible: false` in keyboard test | All pages | ✅ **Fixed** — `:focus-visible` styles added |
 | No skip navigation link | Medium | No `a[href^="#"]` found | All pages | ✅ **Fixed** — Skip link added to `base.html` |
 | Table overflow at 375px viewport | Medium | Jobs: 560px in 341px container; Profiles: 523px in 341px container | Jobs, Profiles | ✅ **Fixed** — `overflow-x: auto` on mobile |
-| Missing `aria-label` on form controls | Medium | 3 SELECTs (Jobs), 6 elements (Lab), 1 (Profiles), 1 (Changes), 3 INPUTs (Settings) | All form pages | ✅ **Fixed** — 25 ARIA labels added |
+| Missing `aria-label` on form controls | Medium | 3 SELECTs (Jobs), 6 elements (Lab), 1 (Profiles), 1 (Changes), 3 INPUTs (Settings) | All form pages | ✅ **Fixed** — 39 ARIA labels added |
 | No `role="navigation"` on nav element | Low | 0 `role` attributes on nav | All pages | ✅ **Fixed** — `role="navigation"` added |
-| Raw error messages shown | Low | `http_404`, `Execution error: [Errno 32] Broken pipe` displayed directly | Job detail | ⏳ Open |
+| Raw error messages shown | Low | `http_404`, `Execution error: [Errno 32] Broken pipe` displayed directly | Job detail | ⏳ Open (Phase 2) |
+| No light theme | Medium | CSS is dark-only (`color-scheme: dark`) | All pages | ⏳ Open (Phase 2) |
+| No journey mapping for results | Medium | Job detail/results/preview/download not redesigned | Job detail | ⏳ Open (Phase 2) |
 
 ### What passed
 
 - **Navigation:** All 5 nav links work correctly (Jobs, Selector Lab, Profiles, Changes, Settings)
-- **Color contrast:** 38 text elements checked, 0 low-contrast issues (all ratios ≥ 4.5:1)
+- **Color contrast:** 63 text elements checked, 0 low-contrast issues (all ratios ≥ 4.5:1)
 - **Form interactions:** URL input has `required`, all buttons enabled
-- **Keyboard navigation:** 18 focusable elements in logical tab order
+- **Keyboard navigation:** 20 focusable elements in logical tab order, skip link works
+- **ARIA attributes:** 39 labels, 11 roles, 0 missing labels
 - **Empty states:** Profiles and Changes show appropriate empty-state messages
 - **Login error:** Invalid password shows error message correctly
+- **Guided entry choice:** Two paths visible, keyboard accessible, advanced options available
+
+### Code review findings addressed (commit `bcceaeb`)
+
+- Added `.env.test` to `.gitignore` (secrets exposure risk)
+- Removed unused `path` field from forms
+- Added `profile_id` and `wait_for_selector` to immediate form (advanced controls)
+- Merged duplicate `selectPath()` loops
+- Added shared test fixtures to `conftest.py`
+- Renamed misleading test name
+- Removed dead `choice-card` class
+- Fixed honesty wording ("ready to use" → "extract its main content")
+- Fixed "Stealth (for protected sites)" → "Stealth"
+- Scoped mobile grid collapse to stats cards only
+- Removed redundant ARIA in lab.html
+- Strengthened 13 test assertions
 
 ### Screenshots
 

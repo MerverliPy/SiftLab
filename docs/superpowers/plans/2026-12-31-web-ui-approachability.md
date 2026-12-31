@@ -19,7 +19,7 @@ Deliver a broad redesign in phases without sacrificing existing workflows. The e
 
 **Exit:** A documented baseline, design direction, and explicit picker/automation decisions or decision owners; outstanding unknowns are visible.
 
-**Current discovery status:** [Source and PDF inventory](2026-12-31-web-ui-baseline-inventory.md) and picker feasibility are documented. The release owner chose to decide automation scope later. Picker inclusion remains undecided. Static PDFs cannot verify user task completion, interactive accessibility, or live responsive behavior; participant testing and live checks remain open. Agent-assisted browser testing is evaluated in the inventory and does not substitute for a human usability participant.
+**Current discovery status:** [Source and PDF inventory](2026-12-31-web-ui-baseline-inventory.md), picker feasibility, and live agent testing are documented. The release owner chose to decide automation scope later. Picker inclusion remains undecided. Live agent testing confirmed the full pipeline works (E2E scrape: 7.5s, 0 errors) and identified 6 UI issues (no focus indicator, no skip link, table overflow at 375px, missing aria-labels). Participant testing and iPhone Safari checks remain open. Agent-assisted browser testing is available via the `siftlab-ui-testing` skill.
 
 ## Phase 1 — Design foundation and first journey
 

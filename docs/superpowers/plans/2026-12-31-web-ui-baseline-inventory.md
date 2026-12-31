@@ -125,6 +125,34 @@ Saved to `/tmp/siftlab-spike/comprehensive-test/`:
 - Environment setup script: `/tmp/siftlab-test-start.sh`
 - UI testing skill: `~/.config/opencode/skills/siftlab-ui-testing/`
 
+### End-to-end pipeline verification
+
+A full end-to-end scrape test confirmed the complete pipeline works:
+
+| Metric | Value |
+|---|---|
+| Test URL | `https://example.com` |
+| Job ID | `job_6979f779db9b46dd` |
+| Job status | `completed` |
+| Total time | 7.5 seconds |
+| HTTP result | 200 OK, 88ms, 577 bytes |
+| Markdown extraction | 307 bytes content |
+| Console errors | 0 |
+
+**Pipeline steps verified:**
+1. Login → authenticated successfully
+2. URL submission → `https://example.com` with HTTP mode
+3. Job creation → queued, then dispatched to browser worker
+4. HTTP fetch → 200 OK in 88ms
+5. Markdown extraction → clean content produced
+6. Artifact viewer → displays extracted content correctly
+7. Artifact links → Markdown, JSON, CSV, HTML all present
+8. Selector Lab integration → snapshot loaded with job ID
+9. Re-run button → available on completed job
+10. Console errors → none
+
+**Conclusion:** The backend pipeline (app → browser worker → extraction → artifacts) is fully operational. UI issues identified in the test suite are frontend-only and do not affect core functionality.
+
 ## Hands-on work still needed
 
 - Recruit project-team participants and run each journey without assistance; record tasks, environment, completion, time if useful, points of confusion, and failures. No participant testing was performed for this inventory.

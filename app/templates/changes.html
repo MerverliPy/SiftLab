@@ -11,9 +11,9 @@
   </div>
 
   <div class="grid md:grid-cols-5 gap-2 mb-4">
-    <input id="watch-name" placeholder="Watch name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
-    <input id="watch-url" type="url" placeholder="https://example.com/product" class="md:col-span-2 px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
-    <select id="watch-profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+    <input id="watch-name" aria-label="Watch name" placeholder="Watch name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input id="watch-url" type="url" aria-label="Watch URL" placeholder="https://example.com/product" class="md:col-span-2 px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <select id="watch-profile" aria-label="Extraction profile for watch" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
       <option value="">No profile</option>
       <option value="auto">Auto-match URL</option>
       {% for p in profiles %}

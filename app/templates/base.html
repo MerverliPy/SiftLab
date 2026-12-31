@@ -8,6 +8,9 @@
   <script src="/static/htmx.min.js"></script>
 </head>
 <body class="bg-canvas text-slate-100 min-h-screen font-sans antialiased">
+  <a href="#main" class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:bg-accent focus:text-slate-950 focus:px-4 focus:py-2 focus:rounded-md focus:font-semibold">
+    Skip to main content
+  </a>
   <header class="border-b border-line bg-panel/90 backdrop-blur sticky top-0 z-20">
     <div class="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-6">
@@ -15,7 +18,7 @@
           <span class="w-2.5 h-2.5 rounded-full bg-accent"></span>SiftLab
           <span class="text-xs font-mono text-slate-400">v{{ version }}</span>
         </a>
-        <nav class="flex items-center gap-4 text-sm">
+        <nav role="navigation" aria-label="Main navigation" class="flex items-center gap-4 text-sm">
           <a href="/jobs" class="{% if active_nav == 'jobs' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Jobs</a>
           <a href="/lab" class="{% if active_nav == 'lab' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Selector Lab</a>
           <a href="/profiles" class="{% if active_nav == 'profiles' %}text-accent font-medium{% else %}text-slate-300 hover:text-white{% endif %}">Profiles</a>
@@ -34,7 +37,7 @@
       </div>
     </div>
   </header>
-  <main class="max-w-7xl mx-auto px-4 py-6">
+  <main id="main" class="max-w-7xl mx-auto px-4 py-6" tabindex="-1">
     {% block content %}{% endblock %}
   </main>
 </body>

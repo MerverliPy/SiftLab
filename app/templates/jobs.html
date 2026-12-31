@@ -23,13 +23,13 @@
 <form method="post" action="/ui/jobs" class="bg-panel border border-line rounded-lg p-4 mb-5 flex flex-wrap gap-3 items-center">
   <input type="url" name="url" required placeholder="https://example.com/article"
     class="flex-1 min-w-[240px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
-  <select name="mode" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+  <select name="mode" aria-label="Fetch mode" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
     <option value="auto">Auto Escalation</option>
     <option value="http">HTTP / TLS only</option>
     <option value="dynamic">Dynamic (Playwright)</option>
     <option value="stealth">Stealth</option>
   </select>
-  <select name="profile_id" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+  <select name="profile_id" aria-label="Extraction profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
     <option value="">No profile</option>
     <option value="auto">Auto-match URL pattern</option>
     {% for p in profiles %}
@@ -46,7 +46,7 @@
 <form method="get" action="/jobs" class="flex flex-wrap gap-2 items-center mb-3">
   <input type="text" name="search" value="{{ filter_search or '' }}" placeholder="Search URL, job ID, or error..."
     class="flex-1 min-w-[200px] px-3 py-1.5 rounded-md bg-panel border border-line text-xs font-mono text-white focus:outline-none focus:border-accent" />
-  <select name="status" class="px-3 py-1.5 rounded-md bg-panel border border-line text-xs text-white">
+  <select name="status" aria-label="Filter by status" class="px-3 py-1.5 rounded-md bg-panel border border-line text-xs text-white">
     <option value="">All statuses</option>
     {% for st in ['queued', 'running', 'completed', 'blocked', 'failed', 'cancelled'] %}
     <option value="{{ st }}" {% if filter_status == st %}selected{% endif %}>{{ st }}</option>

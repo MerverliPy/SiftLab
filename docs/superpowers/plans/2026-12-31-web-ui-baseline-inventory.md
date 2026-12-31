@@ -94,14 +94,14 @@ A Playwright-driven agent tested the SiftLab web UI against a local instance (v0
 
 ### Confirmed UI issues
 
-| Issue | Severity | Evidence | Location |
-|---|---|---|---|
-| No visible focus indicator | High | `focus_visible: false` in keyboard test | All pages |
-| No skip navigation link | Medium | No `a[href^="#"]` found | All pages |
-| Table overflow at 375px viewport | Medium | Jobs: 560px in 341px container; Profiles: 523px in 341px container | Jobs, Profiles |
-| Missing `aria-label` on form controls | Medium | 3 SELECTs (Jobs), 6 elements (Lab), 1 (Profiles), 1 (Changes), 3 INPUTs (Settings) | All form pages |
-| No `role="navigation"` on nav element | Low | 0 `role` attributes on nav | All pages |
-| Raw error messages shown | Low | `http_404`, `Execution error: [Errno 32] Broken pipe` displayed directly | Job detail |
+| Issue | Severity | Evidence | Location | Status |
+|---|---|---|---|---|
+| No visible focus indicator | High | `focus_visible: false` in keyboard test | All pages | ✅ **Fixed** — `:focus-visible` styles added |
+| No skip navigation link | Medium | No `a[href^="#"]` found | All pages | ✅ **Fixed** — Skip link added to `base.html` |
+| Table overflow at 375px viewport | Medium | Jobs: 560px in 341px container; Profiles: 523px in 341px container | Jobs, Profiles | ✅ **Fixed** — `overflow-x: auto` on mobile |
+| Missing `aria-label` on form controls | Medium | 3 SELECTs (Jobs), 6 elements (Lab), 1 (Profiles), 1 (Changes), 3 INPUTs (Settings) | All form pages | ✅ **Fixed** — 25 ARIA labels added |
+| No `role="navigation"` on nav element | Low | 0 `role` attributes on nav | All pages | ✅ **Fixed** — `role="navigation"` added |
+| Raw error messages shown | Low | `http_404`, `Execution error: [Errno 32] Broken pipe` displayed directly | Job detail | ⏳ Open |
 
 ### What passed
 

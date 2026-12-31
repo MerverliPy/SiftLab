@@ -6,8 +6,8 @@
   <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (flat fields, optional CSS <code>attr</code> such as <code>href</code>/<code>content</code>, repeating rows via <code>item_selector</code>, plus embedded JSON-LD/OpenGraph metadata). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
 
   <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
-    <label class="text-xs text-slate-300">Snapshot Job:</label>
-    <select name="job_id" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
+    <label for="lab-snapshot-select" class="text-xs text-slate-300">Snapshot Job:</label>
+    <select id="lab-snapshot-select" name="job_id" aria-label="Select snapshot job" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
       {% for j in jobs %}
       <option value="{{ j.id }}" {% if selected_job and selected_job.id == j.id %}selected{% endif %}>
         {{ j.id }} — {{ j.url }} ({{ j.status }})
@@ -19,7 +19,7 @@
   {% if selected_job %}
   <div class="flex flex-wrap gap-3 items-center mb-4">
     <label for="lab-profile-select" class="text-xs text-slate-300">Load Profile:</label>
-    <select id="lab-profile-select" onchange="loadSelectedProfile()" class="min-w-[220px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs text-white">
+    <select id="lab-profile-select" aria-label="Load existing profile" onchange="loadSelectedProfile()" class="min-w-[220px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs text-white">
       <option value="">New profile...</option>
       {% for p in profiles %}
       <option value="{{ p.id }}">{{ p.name }}</option>
@@ -40,8 +40,8 @@
 ]</textarea>
       </details>
       <div class="grid grid-cols-2 gap-2">
-        <input id="lab-item-selector" name="item_selector" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
-        <select id="lab-item-selector-type" name="item_selector_type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+        <input id="lab-item-selector" name="item_selector" aria-label="Item selector for repeating rows" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+        <select id="lab-item-selector-type" name="item_selector_type" aria-label="Item selector type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
           <option value="css">css</option>
           <option value="xpath">xpath</option>
         </select>
@@ -50,7 +50,7 @@
         <button onclick="runLabTest()" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">
           Test on Snapshot
         </button>
-        <input id="profile-name" placeholder="profile-name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+        <input id="profile-name" aria-label="Profile name" placeholder="profile-name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
         <button id="lab-save-profile-btn" onclick="saveProfile()" class="px-4 py-2 rounded-md bg-card border border-line hover:border-accent text-xs text-white">
           Save Profile
         </button>

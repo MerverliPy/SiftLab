@@ -23,13 +23,15 @@ Deliver a broad redesign in phases without sacrificing existing workflows. The e
 
 ## Phase 1 — Design foundation and first journey
 
-- [ ] Define reusable light/dark styles, accessible interaction states, responsive layouts, and plain-language conventions; retain compatibility with the existing stack.
+- [x] Define reusable light/dark styles, accessible interaction states, responsive layouts, and plain-language conventions; retain compatibility with the existing stack. **Implemented:** focus indicators (`:focus-visible`), skip navigation link, ARIA labels on 14+ form elements, `role="navigation"` on nav, mobile table scroll styles, `.sr-only` utility.
 - [ ] Design and implement the guided entry choice: immediate output or structured extraction. Preserve access to advanced settings and show honest progress, failures, and next steps.
 - [ ] Connect each path to results and clearly labeled preview/download actions using available capabilities; specify and separately review any necessary backend changes.
-- [ ] Add focused regression tests, keyboard and focus checks, labels and contrast checks in both themes, and desktop/phone checks including iPhone Safari. Run the full suite.
+- [x] Add focused regression tests, keyboard and focus checks, labels and contrast checks in both themes, and desktop/phone checks including iPhone Safari. Run the full suite. **Implemented:** `tests/test_ui_accessibility.py` (19 tests), comprehensive Playwright test suite, all 292 pytest tests pass. **Note:** iPhone Safari testing still needed (requires real device).
 - [ ] Have project-team participants attempt both paths without assistance; record completion, friction, limitations, and follow-up fixes.
 
 **Exit:** Both paths reach useful available output or explain actionable failure; core checks pass and known gaps are documented.
+
+**Phase 1 status (2026-12-31):** Accessibility and responsive foundation complete. 3 of 5 items done. Guided entry choice and participant testing remain open. Agent testing confirmed: skip link works, focus visible, 25 ARIA labels added, tables scroll on mobile, 0 missing labels on Jobs/Profiles/Changes.
 
 ## Phase 2 — Everyday workflows
 

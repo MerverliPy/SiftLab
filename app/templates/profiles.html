@@ -13,15 +13,15 @@
   <h2 id="profile-form-title" class="text-xs uppercase tracking-wider text-slate-400 mb-3">Create Profile</h2>
   <form id="profile-form" onsubmit="saveProfileForm(event)" class="grid md:grid-cols-3 gap-3">
     <input type="hidden" name="profile_id" value="" />
-    <input name="name" required placeholder="Profile name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
-    <input name="target_url_pattern" placeholder="Target URL hint" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
-    <input name="description" placeholder="Description" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
-    <input name="item_selector" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
-    <select name="item_selector_type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
+    <input name="name" required aria-label="Profile name" placeholder="Profile name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="target_url_pattern" aria-label="Target URL hint" placeholder="Target URL hint" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="description" aria-label="Profile description" placeholder="Description" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
+    <input name="item_selector" aria-label="Item selector for repeating rows" placeholder="Optional item_selector (e.g. .product-card)" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <select name="item_selector_type" aria-label="Item selector type" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white">
       <option value="css">css</option>
       <option value="xpath">xpath</option>
     </select>
-    <input name="selectors" placeholder='Selectors JSON e.g. [{"name":"title","selector":"h1"}]' class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
+    <input name="selectors" aria-label="Selectors JSON" placeholder='Selectors JSON e.g. [{"name":"title","selector":"h1"}]' class="px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
     <div class="md:col-span-3 flex items-center gap-2">
       <button type="submit" id="profile-submit-btn" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">Save Profile</button>
       <button type="button" id="profile-cancel-edit" onclick="resetProfileForm()" class="hidden px-3 py-2 rounded-md bg-card border border-line text-xs text-slate-300">Cancel Edit</button>

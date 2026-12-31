@@ -7,7 +7,7 @@
 
 ## 1. System Overview
 
-**SiftLab** uses a **two-container split** (`app` + isolated `browser-worker`) powered by [`D4Vinci/Scrapling`](https://github.com/D4Vinci/Scrapling). Separating the lightweight API/UI/HTTP plane from the headless Chromium plane ensures runaway browser memory or hung tabs never crash the control plane, while keeping self-hosting to a single `docker compose up` with zero external database or queue services in `v0.1.0`.
+**SiftLab** uses a **two-container split** (`app` + isolated `browser-worker`) powered by [`D4Vinci/Scrapling`](https://github.com/D4Vinci/Scrapling). Separating the lightweight API/UI/HTTP plane from the headless Chromium plane ensures runaway browser memory or hung tabs never crash the control plane, while keeping self-hosting to a single `docker compose up` with zero external database or queue services through `v0.4.1`.
 
 ```mermaid
 flowchart TB
@@ -265,6 +265,6 @@ Because a self-hosted SiftLab node typically sits on a private LAN or Tailscale 
   - **Byte-capped embedded metadata extraction** (all valid JSON-LD blocks, OpenGraph/Twitter tags, and canonical URL in `result.json` and `/api/v1/lab/test`, excluding `__NEXT_DATA__`).
   - Stateless **`stdio` MCP adapter** (`mcp_server/server.py`, 10 tools including `siftlab_lab_test`, `siftlab_list_jobs`, `siftlab_cancel_job`, `siftlab_save_profile`, `siftlab_delete_profile`, and configurable `preview_max_bytes`).
   - Full async SQLite offloading in `JobRunner`, completed-only serialized adaptive fingerprint persistence, automatic orphan reaping, `profiles:write` gating on `lab/test` `auto_save=True`, bounded SSRF proxy (`407` auth + port allowlist + caps), and self-hosted static UI assets.
-  - **`v0.4.x` workflow and hardening features:** `max_age_s` freshness caching, atomic batch submission (`parent_job_id`), `profile_id: "auto"` URL pattern routing, `/jobs` search/pagination, pull-only watches with automatic completion diffing (explicit `row_index=0` single-record scope) and potential baseline-artifact protection, `/changes` UI + Bearer-authenticated Atom feed, `/data` disk circuit breaker, `GET /api/v1/stats` telemetry, fail-closed four-secret configuration, internal `:8000` bridge denial, persistent session revocation, and strict CSRF checks.
+  - **`v0.4.x` workflow and hardening features:** `max_age_s` freshness caching, atomic batch submission (`parent_job_id`), `profile_id: "auto"` URL pattern routing, `/jobs` search/pagination, pull-only watches with automatic completion diffing (explicit `row_index=0` single-record scope) and baseline/last-artifact protection, `/changes` UI + Bearer-authenticated Atom feed, `/data` disk circuit breaker, `GET /api/v1/stats` telemetry, fail-closed four-secret configuration, internal `:8000` bridge denial, persistent session revocation, and strict CSRF checks.
 - **Deferred (`v0.5.0+`):**
   - Multi-user auth / RBAC / OIDC; Redis / Postgres backends and multi-worker horizontal scaling; `linux/arm64` GHCR builds; a third-container SSRF proxy split; and MCP tools for watches/changes/batch/stats.

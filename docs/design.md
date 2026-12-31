@@ -13,13 +13,13 @@ SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser
 2. **Respect the target & the user's time:** Selector Lab tests against a **captured HTML snapshot** locally (instant, zero outbound requests).
 3. **Calm, zero-build UI:** Match a dark-slate homelab dashboard aesthetic using server-rendered HTML + HTMX + self-hosted CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA or external CDN.
 4. **Honest about limits:** CAPTCHAs and hard anti-bot gates render clearly as `Blocked` with diagnostic details rather than faking reliability.
-5. **API-first for automation & future channels:** Every UI button maps cleanly to `/api/v1/*`, making the `v0.2.0` optional Discord bot and MCP server thin adapters over the same platform.
+5. **API-first for automation & future channels:** Every UI button maps cleanly to `/api/v1/*`, making the MCP server and out-of-tree clients (e.g., a Discord bot) thin adapters over the same platform.
 
 ---
 
 ## 2. Pain-Point → Solution Matrix
 
-| Common Scraping Pain Point | How SiftLab Solves It (`v0.1.0`) |
+| Common Scraping Pain Point | How SiftLab Solves It (`v0.4.1`) |
 | :--- | :--- |
 | Selectors break silently after redesigns | **Adaptive Selector Lab** saves local JSON element fingerprints (`app/parser.py`) and flags fields as `Direct` vs. `Relocated` (with heuristic similarity score). |
 | Headless browsers eat RAM & crash the app | **Two-container split** (`browser-worker` isolated with `mem_limit: 4g`, `shm_size: 1g`, `init: true`, per-job `os.killpg` reaping) + **HTTP-first smart escalation**. |
@@ -45,17 +45,17 @@ Cohesive dark-slate palette (`#0F172A`, crisp borders, high-contrast status pill
 
 ---
 
-## 4. Navigation & Core Screens (`v0.1.0`)
+## 4. Navigation & Core Screens (`v0.4.1`)
 
 Top navigation bar (collapses cleanly on mobile):
-**`SiftLab`** | `Jobs` | `Selector Lab` | `Profiles` | `Settings` | `[Browser Worker: Online]` *(live pill)*
+**`SiftLab`** | `Jobs` | `Selector Lab` | `Profiles` | `Changes` | `Settings` | `[Browser Worker: Online]` *(live pill)*
 
 ### 4.1 Dashboard & Jobs Queue (`/` and `/jobs`)
 At-a-glance status bar + live-polling job table (HTMX polls every 2s only while jobs are `queued`/`running`), with search/status filters, pagination, profile auto-routing, and optional `wait_for_selector` on submission.
 
 ```text
 +-------------------------------------------------------------------------+
-| SiftLab   [Jobs]  [New Scrape]  [Selector Lab]  [Profiles]  [Settings]  |
+| SiftLab   [Jobs]  [New Scrape]  [Selector Lab]  [Profiles]  [Changes]  [Settings] |
 |                                                ● Browser Worker: Online |
 +-------------------------------------------------------------------------+
 | [ Active: 2 ]  [ Completed (24h): 48 ]  [ Blocked: 3 ]  [ HTTP%: 79% ]  |

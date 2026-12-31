@@ -456,7 +456,7 @@ class SiftLabMcpServer:
             try:
                 message = json.loads(line)
             except json.JSONDecodeError as exc:
-                self._log(stderr, f"parse error: {exc}; line={line!r}")
+                self._log(stderr, f"parse error: {exc}")
                 self._write(stdout, self._error_response(None, -32700, "Parse error"))
                 continue
             try:
@@ -810,7 +810,7 @@ class SiftLabMcpServer:
     def _tool_create_watch(self, arguments: dict[str, Any]) -> dict[str, Any]:
         name = self._require_string(arguments, "name")
         url = self._require_string(arguments, "url")
-        mode = arguments.get("mode") or DEFAULT_MODE
+        mode = arguments.get("mode", DEFAULT_MODE)
         if not isinstance(mode, str) or mode not in VALID_JOB_MODES:
             raise ToolError(
                 f"Invalid argument mode; expected one of {', '.join(VALID_JOB_MODES)}"
@@ -914,8 +914,8 @@ class SiftLabMcpServer:
 
     def _tool_get_artifact(self, arguments: dict[str, Any]) -> dict[str, Any]:
         job_id = self._require_string(arguments, "job_id")
-        artifact = arguments.get("artifact") or DEFAULT_ARTIFACT
-        if artifact not in ARTIFACT_NAMES:
+        artifact = arguments.get("artifact", DEFAULT_ARTIFACT)
+        if not isinstance(artifact, str) or artifact not in ARTIFACT_NAMES:
             raise ToolError(
                 f"Unknown artifact: {artifact}; expected one of "
                 f"{', '.join(sorted(ARTIFACT_NAMES))}"

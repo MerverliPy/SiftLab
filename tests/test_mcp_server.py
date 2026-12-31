@@ -556,6 +556,24 @@ def test_siftlab_create_watch_returns_json():
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("mode", ["", False, 0, [], "invalid"])
+def test_create_watch_rejects_invalid_mode_without_request(mode):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    server = _make_server(handler)
+    result = _call_tool(
+        server,
+        "siftlab_create_watch",
+        {"name": "watch", "url": "https://example.com/", "mode": mode},
+    )
+    assert result["result"]["isError"] is True
+    assert requests == []
+
+
 def test_siftlab_delete_watch_returns_json():
     requests: list[httpx.Request] = []
 
@@ -661,6 +679,29 @@ def test_stdio_tool_call_log_excludes_arguments():
     assert "siftlab_get_job" in stderr.getvalue()
     assert "private-marker" not in stderr.getvalue()
     assert json.loads(stdout.getvalue())["id"] == 1
+
+
+def test_stdio_parse_error_does_not_log_input():
+    server = _make_server(lambda request: httpx.Response(500))
+    stdout, stderr = io.StringIO(), io.StringIO()
+    server.run(io.StringIO('{"secret":"private-marker"\n'), stdout, stderr)
+    assert json.loads(stdout.getvalue())["error"]["code"] == -32700
+    assert "parse error" in stderr.getvalue()
+    assert "private-marker" not in stderr.getvalue()
+
+
+@pytest.mark.parametrize("artifact", [["html"], [], False, 0, None, ""])
+def test_get_artifact_rejects_invalid_artifact_as_tool_error(artifact):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    server = _make_server(handler)
+    result = _call_tool(server, "siftlab_get_artifact", {"job_id": "job_1", "artifact": artifact})
+    assert result["result"]["isError"] is True
+    assert requests == []
 
 
 def test_get_job_returns_status_trace_and_extracted_data():

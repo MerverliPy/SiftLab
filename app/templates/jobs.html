@@ -1,6 +1,139 @@
 {% extends "base.html" %}
 {% block title %}Jobs — SiftLab{% endblock %}
 {% block content %}
+
+<!-- Guided Entry Choice -->
+<div id="entry-choice" class="mb-6" role="region" aria-label="Choose extraction path">
+  <h2 class="text-sm font-semibold text-slate-300 mb-3">What would you like to do?</h2>
+  <div class="grid md:grid-cols-2 gap-4">
+    <!-- Immediate Output Path -->
+    <div class="entry-path bg-panel border-2 border-accent rounded-lg p-4 cursor-pointer"
+         data-path="immediate" tabindex="0" role="button"
+         aria-label="Immediate output: Get readable content from a URL"
+         onclick="selectPath('immediate')">
+      <div class="flex items-start gap-3">
+        <div class="w-8 h-8 rounded-full bg-accent/20 flex items-center justify-center flex-shrink-0 mt-0.5">
+          <span class="text-accent text-lg">⚡</span>
+        </div>
+        <div class="flex-1">
+          <h3 class="font-semibold text-white mb-1">Get Clean Output</h3>
+          <p class="text-xs text-slate-400 leading-relaxed">
+            Fetch a URL and get clean, readable content — useful for copying into documents, chats, or AI tools.
+          </p>
+          <p class="text-xs text-slate-400 mt-2">
+            Best for: Articles, documentation, blog posts
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Structured Extraction Path -->
+    <div class="entry-path bg-panel border border-line rounded-lg p-4 cursor-pointer"
+         data-path="structured" tabindex="0" role="button"
+         aria-label="Structured extraction: Extract specific fields from pages"
+         onclick="selectPath('structured')">
+      <div class="flex items-start gap-3">
+        <div class="w-8 h-8 rounded-full bg-card flex items-center justify-center flex-shrink-0 mt-0.5">
+          <span class="text-slate-400 text-lg">📋</span>
+        </div>
+        <div class="flex-1">
+          <h3 class="font-semibold text-white mb-1">Extract Specific Fields</h3>
+          <p class="text-xs text-slate-400 leading-relaxed">
+            Define exactly what to extract — titles, prices, links — and save it as a reusable profile.
+          </p>
+          <p class="text-xs text-slate-400 mt-2">
+            Best for: Product pages, directories, repeated data
+          </p>
+          <a href="/lab" class="inline-block mt-2 text-xs text-accent hover:underline"
+             onclick="event.stopPropagation()">
+            Open Selector Lab →
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Immediate Output Form (default) -->
+<form id="form-immediate" method="post" action="/ui/jobs"
+      class="bg-panel border border-line rounded-lg p-4 mb-5"
+      data-path-form="immediate">
+  <div class="flex flex-wrap gap-3 items-center">
+    <input type="url" name="url" required placeholder="https://example.com/article"
+      aria-label="URL to fetch"
+      class="flex-1 min-w-[240px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
+    <select name="mode" aria-label="Fetch mode" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+      <option value="auto">Auto (recommended)</option>
+      <option value="http">HTTP only (fastest)</option>
+      <option value="dynamic">Dynamic (for JavaScript sites)</option>
+      <option value="stealth">Stealth</option>
+    </select>
+    <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-sm">
+      Get Content
+    </button>
+  </div>
+  <p class="text-xs text-slate-400 mt-2">
+    We'll fetch the page and extract its main content as Markdown.
+  </p>
+  <details class="mt-3">
+    <summary class="text-xs text-slate-400 cursor-pointer hover:text-slate-200">Advanced options</summary>
+    <div class="mt-2 flex flex-wrap gap-3 items-center">
+      <select name="profile_id" aria-label="Extraction profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+        <option value="">No profile</option>
+        <option value="auto">Auto-match URL pattern</option>
+        {% for p in profiles %}
+          <option value="{{ p.id }}">{{ p.name }}</option>
+        {% endfor %}
+      </select>
+      <input type="text" name="wait_for_selector" placeholder="Wait for selector (e.g. .price)"
+        aria-label="Wait for selector"
+        class="min-w-[200px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
+      <span class="text-xs text-slate-400">Wait for an element before extracting</span>
+    </div>
+  </details>
+</form>
+
+<!-- Structured Extraction Form (hidden by default) -->
+<form id="form-structured" method="post" action="/ui/jobs"
+      class="bg-panel border border-line rounded-lg p-4 mb-5 hidden"
+      data-path-form="structured">
+  <div class="flex flex-wrap gap-3 items-center">
+    <input type="url" name="url" required placeholder="https://example.com/product"
+      aria-label="URL to extract from"
+      class="flex-1 min-w-[240px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
+    <select name="mode" aria-label="Fetch mode" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+      <option value="auto">Auto (recommended)</option>
+      <option value="http">HTTP only (fastest)</option>
+      <option value="dynamic">Dynamic (for JavaScript sites)</option>
+      <option value="stealth">Stealth</option>
+    </select>
+    <select name="profile_id" aria-label="Extraction profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
+      <option value="">Select a profile...</option>
+      <option value="auto">Auto-match URL pattern</option>
+      {% for p in profiles %}
+        <option value="{{ p.id }}">{{ p.name }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-sm">
+      Extract Fields
+    </button>
+  </div>
+  <p class="text-xs text-slate-400 mt-2">
+    Choose a profile to extract specific fields, or
+    <a href="/lab" class="text-accent hover:underline">create one in Selector Lab</a>.
+  </p>
+  <details class="mt-3">
+    <summary class="text-xs text-slate-400 cursor-pointer hover:text-slate-200">Advanced options</summary>
+    <div class="mt-2 flex flex-wrap gap-3 items-center">
+      <input type="text" name="wait_for_selector" placeholder="Wait for selector (e.g. .price)"
+        aria-label="Wait for selector"
+        class="min-w-[200px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
+      <span class="text-xs text-slate-400">Wait for an element before extracting</span>
+    </div>
+  </details>
+</form>
+
+<!-- Stats -->
 <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-5">
   <div class="bg-panel border border-line rounded-lg p-3">
     <div class="text-xs text-slate-400">Active</div>
@@ -20,31 +153,10 @@
   </div>
 </div>
 
-<form method="post" action="/ui/jobs" class="bg-panel border border-line rounded-lg p-4 mb-5 flex flex-wrap gap-3 items-center">
-  <input type="url" name="url" required placeholder="https://example.com/article"
-    class="flex-1 min-w-[240px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
-  <select name="mode" aria-label="Fetch mode" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
-    <option value="auto">Auto Escalation</option>
-    <option value="http">HTTP / TLS only</option>
-    <option value="dynamic">Dynamic (Playwright)</option>
-    <option value="stealth">Stealth</option>
-  </select>
-  <select name="profile_id" aria-label="Extraction profile" class="px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white">
-    <option value="">No profile</option>
-    <option value="auto">Auto-match URL pattern</option>
-    {% for p in profiles %}
-      <option value="{{ p.id }}">{{ p.name }}</option>
-    {% endfor %}
-  </select>
-  <input type="text" name="wait_for_selector" placeholder="Optional wait_for_selector (e.g. .price)"
-    class="min-w-[200px] px-3 py-2 rounded-md bg-canvas border border-line text-sm font-mono text-white focus:outline-none focus:border-accent" />
-  <button type="submit" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-sm">
-    Run Scrape
-  </button>
-</form>
-
+<!-- Filter form -->
 <form method="get" action="/jobs" class="flex flex-wrap gap-2 items-center mb-3">
   <input type="text" name="search" value="{{ filter_search or '' }}" placeholder="Search URL, job ID, or error..."
+    aria-label="Search jobs"
     class="flex-1 min-w-[200px] px-3 py-1.5 rounded-md bg-panel border border-line text-xs font-mono text-white focus:outline-none focus:border-accent" />
   <select name="status" aria-label="Filter by status" class="px-3 py-1.5 rounded-md bg-panel border border-line text-xs text-white">
     <option value="">All statuses</option>
@@ -96,7 +208,7 @@
       {% else %}
       <tr>
         <td colspan="5" class="px-4 py-8 text-center text-slate-400 text-sm">
-          No jobs yet. Paste a URL above to run your first smart-escalated scrape.
+          No jobs yet. Paste a URL above to run your first scrape.
         </td>
       </tr>
       {% endfor %}
@@ -116,4 +228,41 @@
   </div>
 </div>
 {% endif %}
+
+<script>
+  function selectPath(path) {
+    document.querySelectorAll('.entry-path').forEach(card => {
+      const isActive = card.dataset.path === path;
+      // Update card border
+      card.classList.toggle('border-accent', isActive);
+      card.classList.toggle('border-2', isActive);
+      card.classList.toggle('border', !isActive);
+      card.classList.toggle('border-line', !isActive);
+      // Update icon colors
+      const icon = card.querySelector('[class*="rounded-full"]');
+      if (icon) {
+        icon.classList.toggle('bg-accent/20', isActive);
+        icon.classList.toggle('bg-card', !isActive);
+        const iconSpan = icon.querySelector('span');
+        if (iconSpan) {
+          iconSpan.classList.toggle('text-accent', isActive);
+          iconSpan.classList.toggle('text-slate-400', !isActive);
+        }
+      }
+    });
+    // Toggle forms
+    document.getElementById('form-immediate').classList.toggle('hidden', path !== 'immediate');
+    document.getElementById('form-structured').classList.toggle('hidden', path !== 'structured');
+  }
+
+  // Keyboard support for entry choice cards
+  document.querySelectorAll('.entry-path').forEach(card => {
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        selectPath(card.dataset.path);
+      }
+    });
+  });
+</script>
 {% endblock %}

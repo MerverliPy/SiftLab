@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from collections import namedtuple
+from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.main import create_app
 
 _DiskUsage = namedtuple("_DiskUsage", ("total", "used", "free"))
 _DEFAULT_DISK_USAGE = _DiskUsage(
@@ -28,3 +33,41 @@ def _default_sufficient_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
         "app.artifacts.shutil.disk_usage",
         lambda _path: _DEFAULT_DISK_USAGE,
     )
+
+
+@pytest.fixture
+def make_settings(tmp_path: Path):
+    """Factory fixture for creating test Settings."""
+    def _make_settings(**overrides) -> Settings:
+        defaults = dict(
+            data_dir=tmp_path,
+            admin_password="test-password",
+            session_secret="test-secret-key",
+            internal_worker_token="test-worker-token",
+            browser_worker_url="http://127.0.0.1:65500",
+            http_concurrency=4,
+            browser_concurrency=2,
+            app_http_timeout_s=55.0,
+            worker_hard_deadline_s=45.0,
+            allow_private_networks=False,
+            ssrf_proxy_port=0,
+            artifact_retention_days=30,
+            lease_duration_s=90,
+            poll_interval_s=0.2,
+            process_pool_workers=1,
+        )
+        defaults.update(overrides)
+        return Settings(**defaults)
+    return _make_settings
+
+
+@pytest.fixture
+def app_client(make_settings):
+    """Factory fixture for creating a logged-in TestClient."""
+    def _make_client(**overrides) -> TestClient:
+        cfg = make_settings(**overrides)
+        app = create_app(cfg, start_background=False)
+        client = TestClient(app)
+        client.post("/login", data={"password": "test-password"})
+        return client
+    return _make_client

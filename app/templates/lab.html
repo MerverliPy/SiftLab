@@ -7,7 +7,7 @@
 
   <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
     <label for="lab-snapshot-select" class="text-xs text-slate-300">Snapshot Job:</label>
-    <select id="lab-snapshot-select" name="job_id" aria-label="Select snapshot job" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
+    <select id="lab-snapshot-select" name="job_id" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
       {% for j in jobs %}
       <option value="{{ j.id }}" {% if selected_job and selected_job.id == j.id %}selected{% endif %}>
         {{ j.id }} — {{ j.url }} ({{ j.status }})

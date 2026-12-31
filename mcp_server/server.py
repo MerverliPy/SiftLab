@@ -27,6 +27,8 @@ DEFAULT_MODE = "auto"
 VALID_JOB_MODES = ("auto", "http", "dynamic", "stealth")
 MAX_BATCH_URLS = 25
 MAX_CACHE_AGE_S = 604800
+TOOL_LIST_CHANGES = "siftlab_list_changes"
+TOOL_GET_STATS = "siftlab_get_stats"
 DEFAULT_ARTIFACT = "markdown"
 DEFAULT_ARTIFACT_MAX_BYTES = 32768
 DEFAULT_ITEM_SELECTOR_TYPE = "css"
@@ -74,6 +76,8 @@ TOOL_HANDLER_NAMES = {
     TOOL_GET_PROFILE: "_tool_get_profile",
     TOOL_SAVE_PROFILE: "_tool_save_profile",
     TOOL_DELETE_PROFILE: "_tool_delete_profile",
+    TOOL_LIST_CHANGES: "_tool_list_changes",
+    TOOL_GET_STATS: "_tool_get_stats",
 }
 
 SELECTOR_SCHEMA: dict[str, Any] = {
@@ -942,6 +946,18 @@ class SiftLabMcpServer:
     def _tool_get_profile(self, arguments: dict[str, Any]) -> dict[str, Any]:
         profile_id = self._require_string(arguments, "profile_id")
         return self._request_json("GET", f"/api/v1/profiles/{profile_id}")
+
+    def _tool_list_changes(self, arguments: dict[str, Any]) -> Any:
+        limit = self._require_int(arguments, "limit", 50)
+        if limit < 1 or limit > 200:
+            raise ToolError("Invalid argument limit; must be between 1 and 200")
+        watch_id = arguments.get("watch_id")
+        if watch_id is not None and not isinstance(watch_id, str):
+            raise ToolError("Invalid watch_id; must be a string")
+        return self._request_json("GET", "/api/v1/changes", params={"limit": limit, "watch_id": watch_id})
+
+    def _tool_get_stats(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return self._request_json("GET", "/api/v1/stats")
 
     def _tool_save_profile(self, arguments: dict[str, Any]) -> dict[str, Any]:
         name = self._require_string(arguments, "name")

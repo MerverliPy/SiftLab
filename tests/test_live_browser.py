@@ -11,6 +11,7 @@ import os
 
 import pytest
 
+import browser_worker.worker_proc as worker_proc_module
 from app.ssrf_proxy import SSRFEgressProxy
 from browser_worker.worker_proc import SubprocessRegistry
 
@@ -121,3 +122,89 @@ async def test_live_playwright_blocks_private_ip_through_default_deny_proxy(monk
     assert not hits, "default-deny proxy allowed a request to reach the loopback server"
     assert SPA_MARKER not in (result.get("html") or "")
     assert result.get("ok") is False or result.get("status_code") == 403
+
+
+@pytest.mark.live_browser
+@pytest.mark.skipif(
+    os.getenv("SIFTLAB_RUN_LIVE_BROWSER_TESTS") != "1",
+    reason=LIVE_BROWSER_SKIP_REASON,
+)
+@pytest.mark.asyncio
+async def test_live_stealth_renders_js_through_authenticated_ssrf_proxy(monkeypatch):
+    spa_server, spa_port, hits = await _start_spa_server()
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, allow_private=True, proxy_token="tok")
+    await proxy.start()
+    try:
+        monkeypatch.setenv("SSRF_EGRESS_PROXY", f"http://127.0.0.1:{proxy.port}")
+        monkeypatch.setenv("SSRF_PROXY_TOKEN", "tok")
+        result = await SubprocessRegistry().run_fetch(
+            job_id="live-stealth-auth",
+            url=f"http://127.0.0.1:{spa_port}/",
+            tier="stealth",
+            wait_for_selector="#rendered",
+            deadline_ms=60000,
+        )
+    finally:
+        await proxy.stop()
+        spa_server.close()
+        await spa_server.wait_closed()
+
+    assert hits, "local SPA server was never reached"
+    assert result["ok"] is True, result.get("error")
+    assert result["status_code"] == 200
+    assert SPA_MARKER in result["html"]
+
+
+@pytest.mark.live_browser
+@pytest.mark.skipif(
+    os.getenv("SIFTLAB_RUN_LIVE_BROWSER_TESTS") != "1",
+    reason=LIVE_BROWSER_SKIP_REASON,
+)
+@pytest.mark.asyncio
+async def test_live_worker_gets_407_with_mismatched_proxy_token(monkeypatch):
+    spa_server, spa_port, hits = await _start_spa_server()
+    proxy = SSRFEgressProxy(host="127.0.0.1", port=0, allow_private=True, proxy_token="tok")
+    await proxy.start()
+    try:
+        monkeypatch.setenv("SSRF_EGRESS_PROXY", f"http://127.0.0.1:{proxy.port}")
+        monkeypatch.setenv("SSRF_PROXY_TOKEN", "wrong-token")
+        result = await SubprocessRegistry().run_fetch(
+            job_id="live-bad-proxy-token",
+            url=f"http://127.0.0.1:{spa_port}/",
+            tier="dynamic",
+            deadline_ms=20000,
+        )
+    finally:
+        await proxy.stop()
+        spa_server.close()
+        await spa_server.wait_closed()
+
+    assert not hits, "mismatched proxy token must not reach the upstream server"
+    assert result.get("ok") is False or result.get("status_code") == 407
+    assert SPA_MARKER not in (result.get("html") or "")
+
+
+@pytest.mark.asyncio
+async def test_worker_drains_over_200kib_stderr_within_hard_deadline(monkeypatch):
+    noisy_child_script = (
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "sys.stderr.write('S' * (220 * 1024))\n"
+        "sys.stderr.flush()\n"
+        "out = {'ok': True, 'status_code': 200, "
+        "'final_url': 'https://example.com/noisy', "
+        "'html': '<html><body>ok</body></html>', 'duration_ms': 1}\n"
+        "sys.stdout.write(json.dumps(out))\n"
+    )
+    monkeypatch.setattr(worker_proc_module, "_CHILD_SCRIPT", noisy_child_script)
+    result = await asyncio.wait_for(
+        SubprocessRegistry().run_fetch(
+            job_id="job-noisy-stderr",
+            url="https://example.com/noisy",
+            tier="dynamic",
+            deadline_ms=5000,
+        ),
+        timeout=15,
+    )
+    assert result["ok"] is True
+    assert result["html"] == "<html><body>ok</body></html>"

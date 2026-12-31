@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    HOME=/tmp \
     SIFTLAB_STRICT_SECRETS=true
 
 WORKDIR /srv/worker
@@ -12,7 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libatomic1 && \
     rm -rf /var/lib/apt/lists/*
 
-RUN pip install "fastapi==0.170.0" "uvicorn[standard]==0.58.0" "scrapling[fetchers]>=0.2.99,<1.0.0" && \
+COPY browser_worker/requirements.lock .
+RUN pip install --no-deps -r requirements.lock && \
     python -m playwright install --with-deps chromium && \
     python -m patchright install --with-deps chromium
 

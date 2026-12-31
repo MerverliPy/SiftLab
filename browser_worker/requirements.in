@@ -1,0 +1,4 @@
+# Top-level inputs for siftlab-browser (resolved into requirements.lock).
+fastapi==0.170.0
+uvicorn[standard]==0.58.0
+scrapling[fetchers]==0.5.4

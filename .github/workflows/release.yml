@@ -80,36 +80,259 @@ jobs:
           SIFTLAB_PORT: "18000"
         run: |
           set -euo pipefail
-          INTERNAL_WORKER_TOKEN="ci-smoke-$(openssl rand -hex 16)"
           SIFTLAB_ADMIN_PASSWORD="$(openssl rand -hex 16)"
           SIFTLAB_SESSION_SECRET="$(openssl rand -hex 32)"
-          export INTERNAL_WORKER_TOKEN SIFTLAB_ADMIN_PASSWORD SIFTLAB_SESSION_SECRET
+          INTERNAL_WORKER_TOKEN="$(openssl rand -hex 32)"
+          SSRF_PROXY_TOKEN="$(openssl rand -hex 32)"
+          export SIFTLAB_ADMIN_PASSWORD SIFTLAB_SESSION_SECRET INTERNAL_WORKER_TOKEN SSRF_PROXY_TOKEN
+          test "$SIFTLAB_ADMIN_PASSWORD" != "$SIFTLAB_SESSION_SECRET"
+          test "$SIFTLAB_SESSION_SECRET" != "$INTERNAL_WORKER_TOKEN"
+          test "$INTERNAL_WORKER_TOKEN" != "$SSRF_PROXY_TOKEN"
           cat > .env <<EOF
           SIFTLAB_VERSION=${SIFTLAB_VERSION}
           INTERNAL_WORKER_TOKEN=${INTERNAL_WORKER_TOKEN}
           SIFTLAB_ADMIN_PASSWORD=${SIFTLAB_ADMIN_PASSWORD}
           SIFTLAB_SESSION_SECRET=${SIFTLAB_SESSION_SECRET}
+          SSRF_PROXY_TOKEN=${SSRF_PROXY_TOKEN}
           SIFTLAB_BIND_ADDR=127.0.0.1
           SIFTLAB_PORT=${SIFTLAB_PORT}
+          SIFTLAB_ALLOW_PRIVATE_NETWORKS=true
           EOF
-          cleanup() { docker compose down -v --remove-orphans; }
+
+          cat > /tmp/siftlab-fixture.py <<'PY'
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          MARKER = "SIFTLAB-LIVE-FIXTURE-MARKER"
+          HTML = (
+              "<!doctype html><html><body><div id='app'>loading</div>"
+              "<script>document.getElementById('app').innerHTML = "
+              "'<span id=\"rendered\">" + MARKER + "</span>';</script>"
+              "</body></html>"
+          ).encode("utf-8")
+
+
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/html; charset=utf-8")
+                  self.send_header("Content-Length", str(len(HTML)))
+                  self.end_headers()
+                  self.wfile.write(HTML)
+
+              def log_message(self, *args):
+                  pass
+
+
+          ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+          PY
+
+          cleanup() {
+            docker rm -f siftlab-fixture >/dev/null 2>&1 || true
+            docker compose down -v --remove-orphans
+          }
           trap cleanup EXIT
+
           docker compose pull
           docker compose up -d
-          rm -f /tmp/siftlab-health.json
-          for _ in $(seq 1 30); do
-            if curl -fsS "http://127.0.0.1:${SIFTLAB_PORT}/health" -o /tmp/siftlab-health.json; then
-              if python3 -c 'import json, sys; sys.exit(0 if json.load(open("/tmp/siftlab-health.json")).get("browser_worker") == "online" else 1)'; then
-                cat /tmp/siftlab-health.json
-                exit 0
+
+          wait_for_browser() {
+            rm -f /tmp/siftlab-health.json
+            for _ in $(seq 1 45); do
+              if curl -fsS "http://127.0.0.1:${SIFTLAB_PORT}/health" -o /tmp/siftlab-health.json; then
+                if python3 -c 'import json, sys; sys.exit(0 if json.load(open("/tmp/siftlab-health.json")).get("browser_worker") == "online" else 1)'; then
+                  cat /tmp/siftlab-health.json
+                  echo
+                  return 0
+                fi
               fi
+              sleep 2
+            done
+            echo "Container smoke check failed; /health did not report browser_worker=online" >&2
+            cat /tmp/siftlab-health.json 2>/dev/null || true
+            docker compose logs --no-color --tail=200 >&2 || true
+            return 1
+          }
+          wait_for_browser
+
+          INTERNAL_NET="$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' siftlab-browser | grep 'siftlab-internal$' | head -n 1)"
+          test -n "$INTERNAL_NET"
+          docker pull python:3.12-slim
+          docker run -d \
+            --name siftlab-fixture \
+            --network "$INTERNAL_NET" \
+            --network-alias siftlab-fixture \
+            -v /tmp/siftlab-fixture.py:/fixture.py:ro \
+            python:3.12-slim python /fixture.py
+          fixture_ready=0
+          for _ in $(seq 1 20); do
+            if docker exec siftlab-fixture python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)" >/dev/null 2>&1; then
+              fixture_ready=1
+              break
             fi
-            sleep 2
+            sleep 1
           done
-          echo "Container smoke check failed; /health did not report browser_worker=online" >&2
-          cat /tmp/siftlab-health.json 2>/dev/null || true
-          docker compose logs --no-color --tail=200 >&2 || true
-          exit 1
+          test "$fixture_ready" = "1"
+          docker exec siftlab-fixture python -c "import urllib.request; assert b'SIFTLAB-LIVE-FIXTURE-MARKER' in urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2).read()"
+
+          cat > /tmp/siftlab-smoke.py <<'PY'
+          import http.cookiejar
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          base = "http://127.0.0.1:" + os.environ["SIFTLAB_PORT"]
+          marker = "SIFTLAB-LIVE-FIXTURE-MARKER"
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+          def request(method, path, *, data=None, headers=None, expected=None):
+              req = urllib.request.Request(
+                  base + path, data=data, headers=headers or {}, method=method
+              )
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      body = resp.read()
+                      status = resp.status
+              except urllib.error.HTTPError as exc:
+                  body = exc.read()
+                  status = exc.code
+              if expected is not None and status != expected:
+                  raise AssertionError(
+                      f"{method} {path}: expected {expected}, got {status}: {body[:500]!r}"
+                  )
+              return status, body
+
+
+          def login():
+              form = urllib.parse.urlencode(
+                  {"password": os.environ["SIFTLAB_ADMIN_PASSWORD"]}
+              ).encode()
+              request(
+                  "POST",
+                  "/login",
+                  data=form,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+                  expected=200,
+              )
+              return {"Origin": base}
+
+
+          def create_and_verify(mode):
+              origin = login()
+              payload = json.dumps(
+                  {"url": "http://siftlab-fixture:8080/", "mode": mode}
+              ).encode()
+              _, body = request(
+                  "POST",
+                  "/api/v1/jobs",
+                  data=payload,
+                  headers={"Content-Type": "application/json", **origin},
+                  expected=201,
+              )
+              job = json.loads(body)
+              job_id = job["id"]
+              deadline = time.monotonic() + 90
+              while time.monotonic() < deadline:
+                  _, job_body = request("GET", f"/api/v1/jobs/{job_id}", expected=200)
+                  job = json.loads(job_body)
+                  if job["status"] in {"completed", "failed", "blocked", "cancelled"}:
+                      break
+                  time.sleep(1)
+              else:
+                  raise AssertionError(f"{mode} job {job_id} timed out")
+              if job["status"] != "completed":
+                  raise AssertionError(
+                      f"{mode} job {job_id} ended as {job['status']}: "
+                      f"{job.get('error_summary')}"
+                  )
+              _, artifact = request(
+                  "GET", f"/api/v1/jobs/{job_id}/artifacts/markdown", expected=200
+              )
+              text = artifact.decode("utf-8", errors="replace")
+              if marker not in text:
+                  raise AssertionError(
+                      f"{mode} content.md missing rendered marker: {text[:500]!r}"
+                  )
+              print(f"{mode} scrape completed with rendered marker (job {job_id})")
+
+
+          create_and_verify("dynamic")
+          create_and_verify("stealth")
+          PY
+          python3 /tmp/siftlab-smoke.py
+
+          PROXY_CODE="$(docker compose exec -T browser-worker curl -sS -o /dev/null -w '%{http_code}' --proxy http://siftlab-app:8899 --proxy-user siftlab:wrong-token http://example.com/)"
+          test "$PROXY_CODE" = "407" || { echo "Expected 407 from siftlab-browser with wrong proxy token, got $PROXY_CODE" >&2; exit 1; }
+
+          APP_CODE="$(docker compose exec -T browser-worker curl -sS -o /dev/null -w '%{http_code}' http://siftlab-app:8000/health)"
+          test "$APP_CODE" = "403" || { echo "Expected 403 from siftlab-browser to siftlab-app:8000, got $APP_CODE" >&2; exit 1; }
+
+          sed -i 's/^SIFTLAB_ALLOW_PRIVATE_NETWORKS=true$/SIFTLAB_ALLOW_PRIVATE_NETWORKS=false/' .env
+          docker compose up -d --force-recreate --no-deps siftlab-app
+          wait_for_browser
+
+          cat > /tmp/siftlab-blocked.py <<'PY'
+          import http.cookiejar
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          base = "http://127.0.0.1:" + os.environ["SIFTLAB_PORT"]
+          jar = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+          def request(method, path, *, data=None, headers=None, expected=None):
+              req = urllib.request.Request(
+                  base + path, data=data, headers=headers or {}, method=method
+              )
+              try:
+                  with opener.open(req, timeout=30) as resp:
+                      body = resp.read()
+                      status = resp.status
+              except urllib.error.HTTPError as exc:
+                  body = exc.read()
+                  status = exc.code
+              if expected is not None and status != expected:
+                  raise AssertionError(
+                      f"{method} {path}: expected {expected}, got {status}: {body[:500]!r}"
+                  )
+              return status, body
+
+
+          form = urllib.parse.urlencode(
+              {"password": os.environ["SIFTLAB_ADMIN_PASSWORD"]}
+          ).encode()
+          request(
+              "POST",
+              "/login",
+              data=form,
+              headers={"Content-Type": "application/x-www-form-urlencoded"},
+              expected=200,
+          )
+          payload = json.dumps(
+              {"url": "http://siftlab-fixture:8080/", "mode": "dynamic"}
+          ).encode()
+          _, body = request(
+              "POST",
+              "/api/v1/jobs",
+              data=payload,
+              headers={"Content-Type": "application/json", "Origin": base},
+              expected=400,
+          )
+          if b"SSRF blocked" not in body:
+              raise AssertionError(f"Expected SSRF blocked detail, got {body[:500]!r}")
+          print("SSRF default-deny blocked private fixture target")
+          PY
+          python3 /tmp/siftlab-blocked.py
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

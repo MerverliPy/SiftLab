@@ -453,6 +453,69 @@ def test_app_requirements_do_not_include_unused_scrapling_and_lockfile_exists():
     assert "pip install --no-deps -r requirements.lock" in dockerfile
 
 
+def test_browser_worker_lockfile_is_pinned_and_dockerfile_installs_no_deps():
+    root = Path(__file__).resolve().parent.parent
+    req_in = root / "browser_worker" / "requirements.in"
+    assert req_in.exists()
+    assert "scrapling" in req_in.read_text(encoding="utf-8")
+
+    lock_path = root / "browser_worker" / "requirements.lock"
+    assert lock_path.exists()
+    lock_lines = [
+        line.strip()
+        for line in lock_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert lock_lines
+    for line in lock_lines:
+        assert "==" in line, f"unpinned browser requirement: {line}"
+        assert ">=" not in line and "<" not in line, f"range browser requirement: {line}"
+        assert "--hash=" not in line
+    pinned = {line.split("==", 1)[0].lower(): line for line in lock_lines}
+    for package in ("scrapling", "playwright", "patchright"):
+        assert package in pinned
+
+    dockerfile = (root / "browser_worker" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY browser_worker/requirements.lock ." in dockerfile
+    assert "pip install --no-deps -r requirements.lock" in dockerfile
+    assert 'scrapling[fetchers]>=' not in dockerfile
+    # Read-only rootfs needs a writable HOME for Chromium's crashpad handler.
+    assert "HOME=/tmp" in dockerfile
+
+
+def test_mcp_server_requirements_declares_httpx():
+    root = Path(__file__).resolve().parent.parent
+    requirements = (root / "mcp_server" / "requirements.txt").read_text(encoding="utf-8")
+    assert "httpx>=0.27.0,<1.0.0" in requirements
+
+
+def test_release_workflow_smoke_covers_live_browser_proxy_and_ssrf_gates():
+    root = Path(__file__).resolve().parent.parent
+    release = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    for secret in (
+        "SIFTLAB_ADMIN_PASSWORD",
+        "SIFTLAB_SESSION_SECRET",
+        "INTERNAL_WORKER_TOKEN",
+        "SSRF_PROXY_TOKEN",
+    ):
+        assert secret in release
+    for required in (
+        "SIFTLAB-LIVE-FIXTURE-MARKER",
+        'create_and_verify("dynamic")',
+        'create_and_verify("stealth")',
+        "trap cleanup EXIT",
+        "docker rm -f siftlab-fixture",
+        'test "$PROXY_CODE" = "407"',
+        'test "$APP_CODE" = "403"',
+        "SIFTLAB_ALLOW_PRIVATE_NETWORKS=false",
+        "SSRF blocked",
+    ):
+        assert required in release, f"release smoke missing {required!r}"
+    ci = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read" in ci
+    assert "SIFTLAB_RUN_LIVE_BROWSER_TESTS" not in ci
+
+
 def test_package_versions_are_aligned():
     assert app.__version__ == browser_worker.__version__ == mcp_server_server.SERVER_VERSION
     assert app.__version__ == "0.4.0"

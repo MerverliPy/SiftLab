@@ -2,6 +2,13 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.5.3] - 2026-12-31
+
+### Fixed
+- Avoid logging malformed MCP input, which could contain sensitive values.
+- Reject invalid artifact types and invalid watch modes instead of raising internal errors or silently applying defaults.
+- Clarify MCP tool scopes, batch cache-hit behavior, and list-job limits.
+
 ## [0.5.2] - 2026-12-31
 
 ### Fixed

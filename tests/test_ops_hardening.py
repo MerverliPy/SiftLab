@@ -518,7 +518,7 @@ def test_release_workflow_smoke_covers_live_browser_proxy_and_ssrf_gates():
 
 def test_package_versions_are_aligned():
     assert app.__version__ == browser_worker.__version__ == mcp_server_server.SERVER_VERSION
-    assert app.__version__ == "0.5.2"
+    assert app.__version__ == "0.5.3"
 
 
 def test_interfaces_match_concrete_methods():

@@ -24,6 +24,9 @@ VALID_JOB_STATUSES = frozenset({"queued", "running", "completed", "failed", "blo
 POLL_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 DEFAULT_POLL_TIMEOUT_S = 60
 DEFAULT_MODE = "auto"
+VALID_JOB_MODES = ("auto", "http", "dynamic", "stealth")
+MAX_BATCH_URLS = 25
+MAX_CACHE_AGE_S = 604800
 DEFAULT_ARTIFACT = "markdown"
 DEFAULT_ARTIFACT_MAX_BYTES = 32768
 DEFAULT_ITEM_SELECTOR_TYPE = "css"
@@ -38,6 +41,7 @@ MISSING_REQUIRED_ARGUMENT_ERROR = "Missing or invalid required argument"
 INVALID_JSON_RESPONSE_ERROR = "Invalid JSON response from SiftLab API"
 
 TOOL_SCRAPE = "siftlab_scrape"
+TOOL_SCRAPE_BATCH = "siftlab_scrape_batch"
 TOOL_GET_JOB = "siftlab_get_job"
 TOOL_LIST_JOBS = "siftlab_list_jobs"
 TOOL_CANCEL_JOB = "siftlab_cancel_job"
@@ -50,6 +54,7 @@ TOOL_DELETE_PROFILE = "siftlab_delete_profile"
 
 TOOL_HANDLER_NAMES = {
     TOOL_SCRAPE: "_tool_scrape",
+    TOOL_SCRAPE_BATCH: "_tool_scrape_batch",
     TOOL_GET_JOB: "_tool_get_job",
     TOOL_LIST_JOBS: "_tool_list_jobs",
     TOOL_CANCEL_JOB: "_tool_cancel_job",
@@ -116,6 +121,39 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
             },
             "required": ["url"],
+        },
+    },
+    {
+        "name": TOOL_SCRAPE_BATCH,
+        "description": (
+            "Submit a batch of URLs to SiftLab as child jobs without polling. "
+            "Returns the parent_job_id, count, and child job summaries; poll with "
+            "siftlab_list_jobs(parent_job_id=...) or siftlab_get_job."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH_URLS,
+                    "description": "URLs to scrape",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": list(VALID_JOB_MODES),
+                    "default": DEFAULT_MODE,
+                },
+                "profile_id": {"type": ["string", "null"]},
+                "wait_for_selector": {"type": ["string", "null"]},
+                "max_age_s": {
+                    "type": ["integer", "null"],
+                    "minimum": 0,
+                    "maximum": MAX_CACHE_AGE_S,
+                },
+            },
+            "required": ["urls"],
         },
     },
     {
@@ -294,6 +332,7 @@ class SiftLabMcpServer:
         self.client = client
         self._sleep = sleep
         self._monotonic = monotonic
+        self._stderr: TextIO | None = None
 
     # --- JSON-RPC framing ---
 
@@ -317,6 +356,7 @@ class SiftLabMcpServer:
         )
 
     def run(self, stdin: TextIO, stdout: TextIO, stderr: TextIO) -> None:
+        self._stderr = stderr
         self._log(stderr, "starting stdio server")
         for raw_line in stdin:
             line = raw_line.strip()
@@ -353,6 +393,8 @@ class SiftLabMcpServer:
             return self._error_response(
                 message_id, -32602, f"Unknown tool: {name}"
             )
+        if self._stderr is not None:
+            self._log(self._stderr, f"tool call: {name}")
         try:
             payload = getattr(self, handler_name)(arguments)
             result = self._tool_result(payload)
@@ -593,6 +635,81 @@ class SiftLabMcpServer:
             "item_count": len(items),
             "attempts": job.get("attempts") or [],
         }
+
+    def _tool_scrape_batch(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        urls = arguments.get("urls")
+        if (
+            not isinstance(urls, list)
+            or not (1 <= len(urls) <= MAX_BATCH_URLS)
+        ):
+            raise ToolError(
+                f"Invalid argument urls; must be a list of 1 to {MAX_BATCH_URLS} URLs"
+            )
+        normalized_urls: list[str] = []
+        for url in urls:
+            if not isinstance(url, str) or not url.strip():
+                raise ToolError(f"{MISSING_REQUIRED_ARGUMENT_ERROR}: urls")
+            normalized_urls.append(url.strip())
+        mode = arguments.get("mode")
+        if mode is None:
+            mode = DEFAULT_MODE
+        if not isinstance(mode, str) or mode not in VALID_JOB_MODES:
+            raise ToolError(
+                f"Invalid argument mode; expected one of {', '.join(VALID_JOB_MODES)}"
+            )
+        profile_id = arguments.get("profile_id")
+        if profile_id is not None and not isinstance(profile_id, str):
+            raise ToolError("Invalid profile_id; must be a string")
+        wait_for_selector = arguments.get("wait_for_selector")
+        if wait_for_selector is not None and not isinstance(wait_for_selector, str):
+            raise ToolError("Invalid wait_for_selector; must be a string")
+        max_age_s = arguments.get("max_age_s")
+        if max_age_s is not None and (
+            isinstance(max_age_s, bool)
+            or not isinstance(max_age_s, int)
+            or max_age_s < 0
+            or max_age_s > MAX_CACHE_AGE_S
+        ):
+            raise ToolError(
+                f"Invalid max_age_s; must be an integer between 0 and {MAX_CACHE_AGE_S}"
+            )
+
+        body: dict[str, Any] = {"urls": normalized_urls, "mode": mode}
+        if profile_id is not None:
+            body["profile_id"] = profile_id
+        if wait_for_selector is not None:
+            body["wait_for_selector"] = wait_for_selector
+        if max_age_s is not None:
+            body["max_age_s"] = max_age_s
+        result = self._request_json("POST", "/api/v1/jobs/batch", json_body=body)
+        if not isinstance(result, dict):
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR)
+        parent_job_id = result.get("parent_job_id")
+        if not isinstance(parent_job_id, str) or not parent_job_id:
+            raise ToolError("Batch creation response missing parent_job_id")
+        raw_jobs = result.get("jobs")
+        if not isinstance(raw_jobs, list):
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR)
+        summaries: list[dict[str, Any]] = []
+        for index, raw_job in enumerate(raw_jobs):
+            job = raw_job if isinstance(raw_job, dict) else {}
+            fallback_job_id = job.get("id")
+            if not isinstance(fallback_job_id, str):
+                fallback_job_id = ""
+            fallback_url = (
+                normalized_urls[index] if index < len(normalized_urls) else ""
+            )
+            summaries.append(
+                self._job_summary(
+                    job,
+                    fallback_job_id=fallback_job_id,
+                    fallback_url=fallback_url,
+                    fallback_mode=mode,
+                    cache_hit=job.get("cache_hit") is True,
+                )
+            )
+        count = result.get("count")  # API-assigned; must be int per contract
+        return {"parent_job_id": parent_job_id, "count": count, "jobs": summaries}
 
     def _tool_get_job(self, arguments: dict[str, Any]) -> dict[str, Any]:
         job_id = self._require_string(arguments, "job_id")

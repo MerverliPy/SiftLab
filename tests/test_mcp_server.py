@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import io
 import json
 from typing import Any, Callable
 
 import httpx
-import pytest
 
-from mcp_server.server import SiftLabMcpServer, create_client
+from mcp_server.server import SiftLabMcpServer
 
 BASE_URL = "https://siftlab.example.test"
 API_KEY = "sfl_test_key_123"

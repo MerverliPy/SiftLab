@@ -17,7 +17,7 @@ install with `pip install -r mcp_server/requirements.txt`).
 | `SIFTLAB_BASE_URL` | Yes | SiftLab base URL, e.g. `https://siftlab.example.com` |
 | `SIFTLAB_API_KEY` | Yes | Scoped `sfl_...` Bearer key (needs `jobs:read`, `jobs:write`, and `profiles:write` for profile saving) |
 
-## Tools (10 total)
+## Tools (18 total)
 
 - `siftlab_scrape(url, mode="auto", profile_id=None, wait_for_selector=None, max_age_s=None, poll_timeout_s=60, preview_max_bytes=4096)` *(bounded `0..32768`; `max_age_s` is `0..604800`; the returned summary includes `cache_hit` from the API JSON / `X-SiftLab-Cache: hit` header)*
 - `siftlab_get_job(job_id)`
@@ -29,6 +29,17 @@ install with `pip install -r mcp_server/requirements.txt`).
 - `siftlab_get_profile(profile_id)`
 - `siftlab_save_profile(name, description=None, target_url_pattern=None, selectors, item_selector=None, item_selector_type="css", profile_id=None)` *(creates on POST when `profile_id` is omitted, otherwise PATCHes; selectors support optional `attr`; null optional fields are omitted from the request)*
 - `siftlab_delete_profile(profile_id)` *(requires `profiles:write`)*
+
+### New in v0.5.0 (8 tools)
+
+- `siftlab_scrape_batch(urls, mode="auto")` *(submit-only `POST /api/v1/jobs/batch`; returns `parent_job_id`, `count`, and child job summaries; **no in-adapter polling** — call with `siftlab_list_jobs(parent_job_id=...)` or `siftlab_get_job`)*
+- `siftlab_list_watches()` *(`GET /api/v1/watches` — lists all watches)*
+- `siftlab_create_watch(name, url, mode="auto", profile_id=None, wait_for_selector=None)` *(`POST /api/v1/watches` — creates a new watch)*
+- `siftlab_delete_watch(watch_id)` *(`DELETE /api/v1/watches/{watch_id}` — deletes a watch)*
+- `siftlab_check_watch(watch_id)` *(`POST /api/v1/watches/{watch_id}/check` — checks a watch, returns `{"watch_id", "job"}`)*
+- `siftlab_diff_watch(watch_id, current_job_id)` *(`POST /api/v1/watches/{watch_id}/diff` — diffs a watch against a current job)*
+- `siftlab_list_changes(limit=50, watch_id=None)` *(`GET /api/v1/changes` — lists recent watch changes; `limit` `1..200`, default `50`, optional `watch_id` filter)*
+- `siftlab_get_stats()` *(`GET /api/v1/stats` — returns full SiftLab telemetry payload unchanged)*
 
 ## OpenCode config
 

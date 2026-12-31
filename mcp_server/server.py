@@ -16,7 +16,7 @@ import httpx
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "siftlab"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.5.2"
 LOG_PREFIX = "[siftlab-mcp]"
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "blocked", "cancelled"})
@@ -374,6 +374,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {"profile_id": {"type": "string"}},
             "required": ["profile_id"],
         },
+    },
+    {
+        "name": TOOL_LIST_CHANGES,
+        "description": "List recent SiftLab watch changes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "watch_id": {"type": ["string", "null"]},
+            },
+        },
+    },
+    {
+        "name": TOOL_GET_STATS,
+        "description": "Get SiftLab statistics.",
+        "inputSchema": {"type": "object", "properties": {}},
     },
 ]
 
@@ -954,7 +970,10 @@ class SiftLabMcpServer:
         watch_id = arguments.get("watch_id")
         if watch_id is not None and not isinstance(watch_id, str):
             raise ToolError("Invalid watch_id; must be a string")
-        return self._request_json("GET", "/api/v1/changes", params={"limit": limit, "watch_id": watch_id})
+        params: dict[str, Any] = {"limit": limit}
+        if watch_id is not None:
+            params["watch_id"] = watch_id
+        return self._request_json("GET", "/api/v1/changes", params=params)
 
     def _tool_get_stats(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return self._request_json("GET", "/api/v1/stats")

@@ -2,6 +2,13 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.5.2] - 2026-12-31
+
+### Fixed
+- Align application, browser worker, and MCP server versions for clean-checkout CI.
+- Advertise the existing changes and stats MCP tools, and omit the watch filter when not supplied.
+- Restore accidentally removed MCP regression tests.
+
 ## [0.4.1] - 2026-12-31
 
 ### Added

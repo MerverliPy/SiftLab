@@ -16,6 +16,11 @@ API_KEY = "sfl_test_key_123"
 EXPECTED_TOOLS = {
     "siftlab_scrape",
     "siftlab_scrape_batch",
+    "siftlab_list_watches",
+    "siftlab_create_watch",
+    "siftlab_delete_watch",
+    "siftlab_check_watch",
+    "siftlab_diff_watch",
     "siftlab_get_job",
     "siftlab_get_artifact",
     "siftlab_list_profiles",
@@ -498,4 +503,213 @@ def test_siftlab_scrape_batch_validates_inputs_locally():
         response = _call_tool(server, "siftlab_scrape_batch", arguments)
         assert response["result"]["isError"] is True, arguments
     assert requests == []
+
+
+def test_siftlab_list_watches_returns_json():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+                {"id": "watch_2", "name": "watch_2", "url": "https://example.com/b", "mode": "dynamic"},
+            ],
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_list_watches")
+    payload = _tool_payload(response)
+    assert payload == [
+        {"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+        {"id": "watch_2", "name": "watch_2", "url": "https://example.com/b", "mode": "dynamic"},
+    ]
+    assert len(requests) == 1
+
+
+def test_siftlab_create_watch_returns_json():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            json={"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto", "profile_id": None, "wait_for_selector": None},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_create_watch",
+        {"name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+    )
+    payload = _tool_payload(response)
+    assert payload["id"] == "watch_1"
+    assert payload["name"] == "watch_1"
+    assert payload["url"] == "https://example.com/a"
+    assert payload["mode"] == "auto"
+    assert payload["profile_id"] is None
+    assert payload["wait_for_selector"] is None
+    assert len(requests) == 1
+
+
+def test_siftlab_delete_watch_returns_json():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"deleted": True, "id": "watch_1"})
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_delete_watch", {"watch_id": "watch_1"})
+    payload = _tool_payload(response)
+    assert payload["deleted"] is True
+    assert payload["id"] == "watch_1"
+    assert len(requests) == 1
+
+
+def test_siftlab_check_watch_returns_json():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            json={"watch_id": "watch_1", "job": {"id": "job_1", "status": "queued"}},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_check_watch", {"watch_id": "watch_1"})
+    payload = _tool_payload(response)
+    assert payload["watch_id"] == "watch_1"
+    assert payload["job"]["status"] == "queued"
+    assert len(requests) == 1
+
+
+def test_siftlab_diff_watch_returns_json():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"changed": True, "diff": [{"field": "title", "old": "old", "new": "new"}], "watch": {"id": "watch_1"}},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_diff_watch",
+        {"watch_id": "watch_1", "current_job_id": "job_1"},
+    )
+    payload = _tool_payload(response)
+    assert payload["changed"] is True
+    assert payload["diff"] == [{"field": "title", "old": "old", "new": "new"}]
+    assert payload["watch"]["id"] == "watch_1"
+    assert len(requests) == 1
+
+
+
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+                {"id": "watch_2", "name": "watch_2", "url": "https://example.com/b", "mode": "dynamic"},
+            ],
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_list_watches")
+    payload = _tool_payload(response)
+    assert payload == [
+        {"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+        {"id": "watch_2", "name": "watch_2", "url": "https://example.com/b", "mode": "dynamic"},
+    ]
+    assert len(requests) == 1
+
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            json={"id": "watch_1", "name": "watch_1", "url": "https://example.com/a", "mode": "auto", "profile_id": None, "wait_for_selector": None},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_create_watch",
+        {"name": "watch_1", "url": "https://example.com/a", "mode": "auto"},
+    )
+    payload = _tool_payload(response)
+    assert payload["id"] == "watch_1"
+    assert payload["name"] == "watch_1"
+    assert payload["url"] == "https://example.com/a"
+    assert payload["mode"] == "auto"
+    assert payload["profile_id"] is None
+    assert payload["wait_for_selector"] is None
+    assert len(requests) == 1
+
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"deleted": True, "id": "watch_1"})
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_delete_watch", {"watch_id": "watch_1"})
+    payload = _tool_payload(response)
+    assert payload["deleted"] is True
+    assert payload["id"] == "watch_1"
+    assert len(requests) == 1
+
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            json={"watch_id": "watch_1", "job": {"id": "job_1", "status": "queued"}},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(server, "siftlab_check_watch", {"watch_id": "watch_1"})
+    payload = _tool_payload(response)
+    assert payload["watch_id"] == "watch_1"
+    assert payload["job"]["status"] == "queued"
+    assert len(requests) == 1
+
+
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"changed": True, "diff": [{"field": "title", "old": "old", "new": "new"}], "watch": {"id": "watch_1"}},
+        )
+
+    server = _make_server(handler)
+    response = _call_tool(
+        server,
+        "siftlab_diff_watch",
+        {"watch_id": "watch_1", "current_job_id": "job_1"},
+    )
+    payload = _tool_payload(response)
+    assert payload["changed"] is True
+    assert payload["diff"] == [{"field": "title", "old": "old", "new": "new"}]
+    assert payload["watch"]["id"] == "watch_1"
+    assert len(requests) == 1
+
+
 

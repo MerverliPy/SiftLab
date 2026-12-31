@@ -42,6 +42,11 @@ INVALID_JSON_RESPONSE_ERROR = "Invalid JSON response from SiftLab API"
 
 TOOL_SCRAPE = "siftlab_scrape"
 TOOL_SCRAPE_BATCH = "siftlab_scrape_batch"
+TOOL_LIST_WATCHES = "siftlab_list_watches"
+TOOL_CREATE_WATCH = "siftlab_create_watch"
+TOOL_DELETE_WATCH = "siftlab_delete_watch"
+TOOL_CHECK_WATCH = "siftlab_check_watch"
+TOOL_DIFF_WATCH = "siftlab_diff_watch"
 TOOL_GET_JOB = "siftlab_get_job"
 TOOL_LIST_JOBS = "siftlab_list_jobs"
 TOOL_CANCEL_JOB = "siftlab_cancel_job"
@@ -55,6 +60,11 @@ TOOL_DELETE_PROFILE = "siftlab_delete_profile"
 TOOL_HANDLER_NAMES = {
     TOOL_SCRAPE: "_tool_scrape",
     TOOL_SCRAPE_BATCH: "_tool_scrape_batch",
+    TOOL_LIST_WATCHES: "_tool_list_watches",
+    TOOL_CREATE_WATCH: "_tool_create_watch",
+    TOOL_DELETE_WATCH: "_tool_delete_watch",
+    TOOL_CHECK_WATCH: "_tool_check_watch",
+    TOOL_DIFF_WATCH: "_tool_diff_watch",
     TOOL_GET_JOB: "_tool_get_job",
     TOOL_LIST_JOBS: "_tool_list_jobs",
     TOOL_CANCEL_JOB: "_tool_cancel_job",
@@ -154,6 +164,67 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
             },
             "required": ["urls"],
+        },
+    },
+    {
+        "name": TOOL_LIST_WATCHES,
+        "description": "List all SiftLab watches.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": TOOL_CREATE_WATCH,
+        "description": "Create a SiftLab watch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 120},
+                "url": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "mode": {
+                    "type": "string",
+                    "enum": list(VALID_JOB_MODES),
+                    "default": DEFAULT_MODE,
+                },
+                "profile_id": {"type": ["string", "null"]},
+                "wait_for_selector": {"type": ["string", "null"]},
+            },
+            "required": ["name", "url"],
+        },
+    },
+    {
+        "name": TOOL_DELETE_WATCH,
+        "description": "Delete a SiftLab watch by ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "watch_id": {"type": "string"},
+            },
+            "required": ["watch_id"],
+        },
+    },
+    {
+        "name": TOOL_CHECK_WATCH,
+        "description": "Check a SiftLab watch.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "watch_id": {"type": "string"},
+            },
+            "required": ["watch_id"],
+        },
+    },
+    {
+        "name": TOOL_DIFF_WATCH,
+        "description": "Diff a SiftLab watch against a current job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "watch_id": {"type": "string"},
+                "current_job_id": {"type": "string"},
+            },
+            "required": ["watch_id", "current_job_id"],
         },
     },
     {
@@ -710,6 +781,52 @@ class SiftLabMcpServer:
             )
         count = result.get("count")  # API-assigned; must be int per contract
         return {"parent_job_id": parent_job_id, "count": count, "jobs": summaries}
+
+    # --- Watch tools ---
+
+    def _tool_list_watches(self, arguments: dict[str, Any]) -> Any:
+        return self._request_json("GET", "/api/v1/watches")
+
+    def _tool_create_watch(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        name = self._require_string(arguments, "name")
+        url = self._require_string(arguments, "url")
+        mode = arguments.get("mode") or DEFAULT_MODE
+        if not isinstance(mode, str) or mode not in VALID_JOB_MODES:
+            raise ToolError(
+                f"Invalid argument mode; expected one of {', '.join(VALID_JOB_MODES)}"
+            )
+        profile_id = arguments.get("profile_id")
+        if profile_id is not None and not isinstance(profile_id, str):
+            raise ToolError("Invalid profile_id; must be a string")
+        wait_for_selector = arguments.get("wait_for_selector")
+        if wait_for_selector is not None and not isinstance(wait_for_selector, str):
+            raise ToolError("Invalid wait_for_selector; must be a string")
+        body: dict[str, Any] = {"name": name, "url": url, "mode": mode}
+        if profile_id is not None:
+            body["profile_id"] = profile_id
+        if wait_for_selector is not None:
+            body["wait_for_selector"] = wait_for_selector
+        result = self._request_json("POST", "/api/v1/watches", json_body=body)
+        if not isinstance(result, dict):
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR)
+        return result
+
+    def _tool_delete_watch(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        watch_id = self._require_string(arguments, "watch_id")
+        return self._request_json("DELETE", f"/api/v1/watches/{watch_id}")
+
+    def _tool_check_watch(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        watch_id = self._require_string(arguments, "watch_id")
+        return self._request_json("POST", f"/api/v1/watches/{watch_id}/check")
+
+    def _tool_diff_watch(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        watch_id = self._require_string(arguments, "watch_id")
+        current_job_id = self._require_string(arguments, "current_job_id")
+        body: dict[str, Any] = {"current_job_id": current_job_id}
+        result = self._request_json("POST", f"/api/v1/watches/{watch_id}/diff", json_body=body)
+        if not isinstance(result, dict):
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR)
+        return result
 
     def _tool_get_job(self, arguments: dict[str, Any]) -> dict[str, Any]:
         job_id = self._require_string(arguments, "job_id")

@@ -10,8 +10,8 @@
 SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser containers with a calm, transparent control panel that anyone can self-host.
 
 1. **Explain every fetch:** Never just say *"failed"* or *"success"*. Always show which tier ran (`HTTP`, `Dynamic`, `Stealth`), how long it took, HTTP status, and *why* it escalated.
-2. **Respect the target & the user's time:** Selector Lab tests against the **last captured HTML snapshot** by default (instant, zero wasted requests) and only re-fetches when asked.
-3. **Calm, zero-build UI:** Match the dark-slate aesthetic of **the homelab's Homepage** dashboard using server-rendered HTML + HTMX + Tailwind CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA.
+2. **Respect the target & the user's time:** Selector Lab tests against a **captured HTML snapshot** locally (instant, zero outbound requests).
+3. **Calm, zero-build UI:** Match the dark-slate aesthetic of **the homelab's Homepage** dashboard using server-rendered HTML + HTMX + self-hosted CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA or external CDN.
 4. **Honest about limits:** CAPTCHAs and hard anti-bot gates render clearly as `Blocked` with diagnostic details rather than faking reliability.
 5. **API-first for automation & future channels:** Every UI button maps cleanly to `/api/v1/*`, making the `v0.2.0` optional Discord bot and MCP server thin adapters over the same platform.
 
@@ -51,7 +51,7 @@ Top navigation bar (collapses cleanly on mobile):
 **`SiftLab`** | `Jobs` | `Selector Lab` | `Profiles` | `Settings` | `[Browser Worker: Online]` *(live pill)*
 
 ### 4.1 Dashboard & Jobs Queue (`/` and `/jobs`)
-At-a-glance status bar + live-polling job table (HTMX polls every 2s only while jobs are `queued`/`running`).
+At-a-glance status bar + live-polling job table (HTMX polls every 2s only while jobs are `queued`/`running`), with search/status filters, pagination, profile auto-routing, and optional `wait_for_selector` on submission.
 
 ```text
 +-------------------------------------------------------------------------+
@@ -82,33 +82,31 @@ Shows *what happened and why*, plus tabbed export viewers and one-click download
   - `CSV` (flat table + download) — single-record or multi-row when using `item_selector` profile
   - `Raw HTML` (source snapshot preview + download, served with `Content-Sandbox` + `nosniff`)
 - **Copy** button copies the currently-selected artifact text to clipboard
-- **[Re-run]** and **[Cancel]** buttons (active jobs only)
+- **[Re-run]** (preserving any `wait_for_selector`) and **[Cancel]** buttons (Cancel for active jobs only)
 
 ### 4.3 Adaptive Selector Lab (`/lab`)
 Two-pane interactive workspace (stacks vertically on mobile) designed around **snapshot-first testing**:
 
 ```text
 +-------------------------------------------------------------------------+
-| Selector Lab                                                            |
-| Target URL: [ https://example.com/product     ] [Re-fetch URL] [Auto ▼] |
-| Snapshot: Captured 2m ago via Dynamic (84.2 KB)                         |
+| Adaptive Selector Lab                                                   |
+| Snapshot Job: [ job_... — https://example.com/product (completed) ▼ ]   |
+| Load Profile: [ New profile... ▼ ]                                      |
 +------------------------------------+------------------------------------+
-| Selectors (Single-Record v0.1.0 /   | Live Extraction Preview           |
-| Repeating v0.2.0 with `item_selector`)                            |
-|                                    |                                    |
-| Field: title       [CSS ▼] [✓ Adp] | title     [Direct]                 |
-| [ h1.product-title               ] | "Pro Mechanical Keyboard"          |
-|                                    |                                    |
-| Field: price       [CSS ▼] [✓ Adp] | price     [Relocated 0.89]         |
-| [ .old-price-class               ] | "$129.00" (moved to span.p-val)    |
-|                                    |                                    |
-| [+ Add Field]   [Test on Snapshot] | Profile Name: [ product-page     ] |
-|                                    |                   [Save Profile]   |
+| Selectors                           | Live Extraction Preview            |
+| Field: title  [CSS ▼] [Adaptive]    | { "title": "Pro Mechanical...",    |
+| [ h1.product-title               ] |   "price": ... }                   |
+| Field: price  [CSS ▼] [Adaptive]    | [item rows table when repeating]   |
+| [ .old-price-class               ] |                                    |
+| ...                                 |                                    |
+| Optional item_selector + type       |                                    |
+| [Test on Snapshot] [profile-name]   |                                    |
+| [Save Profile]                      |                                    |
 +------------------------------------+------------------------------------+
 ```
 
-- **Key UX detail:** Editing a selector and clicking **Test on Snapshot** parses the saved `raw.html` locally without triggering any outbound traffic (`auto_save: false` by default).
-- **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, the field renders an amber **`Relocated`** badge with the similarity score so the user knows it *worked* and can optionally update the stored selector.
+- **Key UX detail:** Selecting a Snapshot Job and clicking **Test on Snapshot** parses that job's saved `raw.html` locally without triggering any outbound traffic (`auto_save: false` by default). The lab does not offer a re-fetch action or stale snapshot-age header.
+- **Adaptive feedback:** When a saved profile's CSS class changes on a future fetch, extraction reports `Relocated` with the similarity score so the user knows it *worked* and can optionally update the stored selector.
 - **Attribute extraction, embedded metadata & profile editing (`v0.3.0`):** Selectors support optional `"attr"` (e.g. `"href"`, `"src"`, `"content"`, `"datetime"`) with adaptive relocation preserved; `/api/v1/lab/test` and `result.json` include byte-capped JSON-LD + OpenGraph/canonical `"metadata"`; and Selector Lab lets you load and `PATCH` existing profiles directly while listing up to `100` recent snapshots (plus any explicit `?job_id=`). `/ui/jobs` also exposes optional `wait_for_selector`.
 
 ### 4.4 Profiles (`/profiles`)
@@ -118,11 +116,17 @@ Two-pane interactive workspace (stacks vertically on mobile) designed around **s
 - Clear note that single-record profiles work with `item_selector=None`, and repeating profiles use `item_selector` with a CSS or XPath selector.
 
 ### 4.5 Settings & API Keys (`/settings`) — *Admin Session Only*
-- **API Keys panel:** Create key with name + checkboxes for `jobs:read`, `jobs:write`, `profiles:write`. Displays the full `sfl_...` token **once** in a copy modal; table shows prefix, scopes, last-used timestamp, and `[Revoke]`.
-- **System Health panel:** `app` version (matches GitHub Release tag), `browser-worker` status/active browsers/`max_browsers` (plus `429` backpressure counter), SQLite size, disk usage, and SSRF policy badge (`Private Networks: Blocked` / `Allowed`).
-- **Retention:** Configurable artifact cleanup age (e.g., default `30 days` via `ARTIFACT_RETENTION_DAYS`); read-only `JOB_RETENTION_DAYS` setting for job queue pruning (`default=90`, `0` disables).
-- **Trusted Proxies:** Comma-separated list of trusted proxy IPs/CIDRs (e.g., `127.0.0.1,::1,testclient`) configured via `SIFTLAB_TRUSTED_PROXIES`. Forwarded header fields (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are only honored when the request peer matches a trusted proxy.
-- **SSRF Proxy Token:** Optional `INTERNAL_WORKER_TOKEN`-scoped token (wired to `INTERNAL_WORKER_TOKEN` in `docker-compose.yml`) for the connect-time IP-pinning egress proxy; when set, `CONNECT` and `GET` requests require `Proxy-Authorization: Basic <b64(siftlab:<token>)` or receive `407 Proxy Authentication Required`.
+- **API Keys panel:** Create key with name + checkboxes for `jobs:read`, `jobs:write`, `profiles:write`. Displays the full `sfl_...` token **once** in a copy banner and prepends the new key entry to the list without clearing the banner; table shows prefix, scopes, and `[Revoke]` (with revoked state).
+- **System Health panel:** `app` version, `browser-worker` status, active/max browsers, requests served, worker RSS, `/data` free/used disk, SSRF policy (`Private Networks: Blocked (default-deny)` / `Allowed (opt-in)`), configured trusted proxies, whether the SSRF proxy auth token is configured (boolean only, never the value), SSRF proxy connections and rejected `429`/`431` counters, and both artifact and job DB retention values (`ARTIFACT_RETENTION_DAYS`, `JOB_RETENTION_DAYS`).
+- **Retention:** Artifact cleanup age (default `30 days`) and read-only job DB retention (`default=90`, `0` disables).
+- **Trusted Proxies:** Displayed from `SIFTLAB_TRUSTED_PROXIES` (default `127.0.0.1,::1`); forwarded header fields (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`) are honored only when the request peer matches a trusted proxy.
+- **SSRF Proxy Token:** `SSRF_PROXY_TOKEN` is a required fourth distinct secret with no Compose fallback; the connect-time IP-pinning egress proxy requires `Proxy-Authorization: Basic <b64(siftlab:<token>)>` on `CONNECT` and `GET` requests or returns `407 Proxy Authentication Required`.
+
+### 4.6 Changes & Watches (`/changes`)
+- **Pull-only watches:** Create watches by name, URL, mode, and profile (or `profile_id="auto"`), then click **Check Now** to enqueue a tagged job (`jobs.watch_id`).
+- **Automatic post-check diffing:** The first completed watch job sets the baseline; subsequent completed jobs automatically diff previous vs. current extracted fields and append a change record (no manual diff click required). Manual `POST /api/v1/watches/{id}/diff` remains available for backwards compatibility.
+- **Explicit single-record scope:** Watch diffing compares **`row_index=0` (single-record)** fields only, labeled in both the watch header and inbox. Baseline and last job artifacts are protected from artifact retention sweeps, and `changes.html` handles pruned job links gracefully.
+- **Atom feed:** `GET /api/v1/changes/feed.atom` requires normal `/api/v1/*` auth (`jobs:read` Bearer key or admin session); there is no unauthenticated toggle.
 
 ---
 
@@ -181,9 +185,10 @@ Single header row (`job_id,url,tier_used,<field_1>,<field_2>,...`) with one data
 
 ---
 
-## 6. Future UX Preview: Deferred `v0.3.1+` Candidates
+## 6. Future UX Preview: Deferred `v0.5.0+` Scope
 
-Future capabilities are gated by live `GET /api/v1/stats` telemetry and real-world dogfooding (see [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md)):
-- **Pull-Only Watches + Structured Diffing (`/changes` inbox)** if passive recurring monitoring proves to be the dominant workload.
-- **Freshness Caching (`max_age_s`) + Bounded Batching (`parent_job_id`)** if multi-URL agent sessions prove dominant.
+Future capabilities are intentionally deferred until justified by live `GET /api/v1/stats` telemetry and real-world dogfooding:
+- Multi-user auth / RBAC / OIDC and multi-tenant UI.
+- Redis / Postgres backends, multi-worker horizontal scaling, a third-container SSRF proxy split, and `linux/arm64` GHCR builds.
+- MCP tools for watches/changes/batch/stats.
 - Out-of-tree thin chat clients (e.g., Discord) remain external consumers of `/api/v1/*` rather than a core Compose profile.

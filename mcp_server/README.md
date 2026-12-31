@@ -7,6 +7,9 @@ SiftLab `/api/v1/*` REST API with a Bearer API key.
 It does **not** access SQLite, `/data`, or any `app/` code. Logs are written to
 `stderr` only; `stdout` carries JSON-RPC responses exclusively.
 
+Runtime dependency: `httpx>=0.27.0,<1.0.0` (declared in `mcp_server/requirements.txt`;
+install with `pip install -r mcp_server/requirements.txt`).
+
 ## Environment variables
 
 | Variable | Required | Description |
@@ -14,17 +17,18 @@ It does **not** access SQLite, `/data`, or any `app/` code. Logs are written to
 | `SIFTLAB_BASE_URL` | Yes | SiftLab base URL, e.g. `https://siftlab.example.com` |
 | `SIFTLAB_API_KEY` | Yes | Scoped `sfl_...` Bearer key (needs `jobs:read`, `jobs:write`, and `profiles:write` for profile saving) |
 
-## Tools
+## Tools (10 total)
 
-- `siftlab_scrape(url, mode="auto", profile_id=None, wait_for_selector=None, poll_timeout_s=60, preview_max_bytes=4096)` *(bounded `0..32768`)*
+- `siftlab_scrape(url, mode="auto", profile_id=None, wait_for_selector=None, max_age_s=None, poll_timeout_s=60, preview_max_bytes=4096)` *(bounded `0..32768`; `max_age_s` is `0..604800`; the returned summary includes `cache_hit` from the API JSON / `X-SiftLab-Cache: hit` header)*
 - `siftlab_get_job(job_id)`
-- `siftlab_list_jobs(limit=20, status=None)` *(clamped `1..200`)*
+- `siftlab_list_jobs(limit=20, status=None, search=None, offset=0, parent_job_id=None)` *(limit clamped `1..200`, `offset >= 0`)*
 - `siftlab_cancel_job(job_id)`
 - `siftlab_get_artifact(job_id, artifact="markdown", max_bytes=32768, offset=0)`
 - `siftlab_lab_test(job_id, selectors, item_selector=None, item_selector_type="css", profile_key="lab_preview", auto_save=False)` *(selectors support optional `attr`, e.g. `href`, `src`, `content`, `datetime`; setting `auto_save=True` requires `profiles:write`)*
 - `siftlab_list_profiles()`
 - `siftlab_get_profile(profile_id)`
-- `siftlab_save_profile(name, selectors, item_selector=None, item_selector_type="css", profile_id=None)` *(selectors support optional `attr`)*
+- `siftlab_save_profile(name, description=None, target_url_pattern=None, selectors, item_selector=None, item_selector_type="css", profile_id=None)` *(creates on POST when `profile_id` is omitted, otherwise PATCHes; selectors support optional `attr`; null optional fields are omitted from the request)*
+- `siftlab_delete_profile(profile_id)` *(requires `profiles:write`)*
 
 ## OpenCode config on `dev-host`
 

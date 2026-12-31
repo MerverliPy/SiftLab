@@ -2,6 +2,34 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.4.1] - 2026-12-31
+
+### Added
+- **Watch Auto-Diff & Retention Protection (`app/store.py`, `app/runner.py`, `app/interfaces.py`, `app/artifacts.py`, `app/templates/changes.html`):** Completed jobs tagged with nullable `jobs.watch_id` automatically set the watch baseline or diff `row_index=0` (single-record) extracted fields and record `watch_changes`; baseline/last watch artifacts are protected from `sweep_expired()`, and pruned job links render cleanly. Manual `POST /api/v1/watches/{id}/diff` remains compatible.
+- **Atomic Batch Creation & Cache-Aware Quota (`app/store.py`, `app/main.py`):** Added `SqliteJobStore.create_jobs_batch()` inside a single write transaction; `POST /api/v1/jobs/batch` performs validation and `max_age_s` cache lookups before enforcing per-key quota strictly on cache misses.
+- **Reproducible Builds & Release Smoke Gates (`browser_worker/requirements.in`, `browser_worker/requirements.lock`, `mcp_server/requirements.txt`, `.github/workflows/release.yml`):** Pinned browser-worker dependencies seeded from the verified `v0.4.0` image (`pip install --no-deps -r requirements.lock`), declared MCP `httpx>=0.27.0,<1.0.0`, and expanded tag release smoke tests with four distinct random secrets, `/health` online check, disposable local fixture `dynamic` + `stealth` scrapes with rendered-marker verification, `407` proxy-auth and `:8000 → 403` checks, default-deny SSRF block check, and unconditional teardown.
+- **Live Browser & Ops Hardening Tests (`tests/test_live_browser.py`, `tests/test_ops_hardening.py`, `tests/test_browser_worker.py`):** Added opt-in authenticated-proxy `stealth` and mismatched-token `407` live tests, `>200 KiB` child stderr drain stress test, and lockfile/workflow guard tests.
+- **Operational UI & MCP Polish:** Settings shows retention, trusted proxies, SSRF token configured boolean, and proxy connection/`429`/`431` stats; key creation refreshes the list without clearing the one-time banner; job Re-run preserves hidden `wait_for_selector`. MCP adds `cache_hit` on scrape, `search`/`offset`/`parent_job_id` on list jobs, `description`/`target_url_pattern` on save profile, and `siftlab_delete_profile`.
+- **Security Policy & Documentation Reconciliation (`SECURITY.md`, `README.md`, `docs/architecture.md`, `docs/design.md`, `mcp_server/README.md`, `.env.example`):** Added GitHub Private Vulnerability Reporting policy, documented all four required secrets, removed stale Tailwind/`lab.html`/`settings.html` claims, added `/api/v1/*` contract table, and documented watch `row_index=0` diff scope.
+
+### Security
+- **Fail-Closed `SSRF_PROXY_TOKEN` & `stderr` Deadlock Fix (`app/config.py`, `app/ssrf_proxy.py`, `browser_worker/server.py`, `browser_worker/worker_proc.py`, `docker-compose.yml`):** Removed `INTERNAL_WORKER_TOKEN` fallback; placeholder/blank credentials now fail closed under strict secrets or non-loopback bind. Browser child stderr is continuously drained while retaining a 64 KiB diagnostic tail so noisy Chromium logs cannot deadlock the pipe, with clean task cancellation/await on timeout and overflow.
+- **Internal Bridge Isolation, Persistent Session Revocation & Strict CSRF (`app/main.py`, `app/store.py`, `app/auth.py`, `docker-compose.yml`):** Fixed `siftlab-internal` subnet `172.28.240.0/24` and denied peers from `SIFTLAB_INTERNAL_DENY_CIDRS` on `siftlab-app:8000` (`403`) while leaving `:8899` open. Added SQLite-backed revoked session `jti` persistence and sweep, rejected legacy 2-part session tokens, tightened same-origin CSRF validation, and added operational logging for sweeps, lease reclaims, and SSRF blocks without secret leakage.
+- **Browser Read-Only Home Fix (`browser_worker/Dockerfile`):** Set writable `HOME=/tmp` so Chromium crashpad launches cleanly under `read_only: true` with tmpfs mounts.
+- **Parser XPath Escape (`app/parser.py`):** Escaped XPath string matches so `<`, `>`, and `&` remain literal in extracted spans.
+
+### Fixed
+- **Read-only Browser Stealth Failure:** Chromium `TargetClosedError` in the read-only browser container caused by non-writable home/crashpad state; verified end-to-end `stealth` scraping in local release-smoke flow.
+- **Cache Hits No Longer Count Against Batch Quota:** Batch cache hits bypass quota accounting and are returned alongside newly inserted child jobs.
+
+### Upgrade / Deploy Notes
+- **Fourth required secret:** Add a distinct `SSRF_PROXY_TOKEN` to `.env`; `docker-compose.yml` no longer falls back to `INTERNAL_WORKER_TOKEN`, and placeholder values are rejected.
+- **One-time admin re-login:** Legacy two-part session cookies without a `jti` are rejected after upgrade; sign in again once. Existing logout revocations are stored in the additive `revoked_sessions` table.
+- **Additive schema only:** `_migrate_v020()` adds nullable `jobs.watch_id` and `revoked_sessions` idempotently; rollback ignores them.
+- **Back up SQLite before upgrading** using Python's built-in `sqlite3` module (the `sqlite3` CLI is not in the app image):
+  `docker exec siftlab-app python -c "import sqlite3; src=sqlite3.connect('/data/siftlab.db'); dst=sqlite3.connect('/data/siftlab.db.pre-v0.4.1'); src.backup(dst); dst.close(); src.close()"`
+- **Rollback:** Re-pin `SIFTLAB_VERSION=v0.4.0` in `.env` and run `docker compose up -d`; restore the backup only if database corruption occurs.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

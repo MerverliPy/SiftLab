@@ -1,7 +1,7 @@
 # SiftLab — Technical Architecture
 
 > **Status:** Current architecture reference (reconciled with `v0.4.1`)  
-> **Companion docs:** [Product & UX Design](design.md) · [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md) · [v0.3.0 Plan](superpowers/plans/2026-12-28-siftlab-v0.3.0.md)
+> **Companion docs:** [Product & UX Design](design.md) · [v0.3.0 Design Spec](superpowers/specs/2026-12-28-siftlab-v0.3.0-design.md) · [v0.3.0 Plan](superpowers/plans/2026-12-28-siftlab-v0.3.0.md) · [v0.5.0 Design Spec](superpowers/specs/2026-12-31-siftlab-v0.5.0-design.md) · [v0.5.0 Plan](superpowers/plans/2026-12-31-siftlab-v0.5.0.md)
 
 ---
 

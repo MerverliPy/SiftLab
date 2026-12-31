@@ -32,7 +32,7 @@ openssl rand -hex 32
 
 docker compose up -d
 ```
-1. Open `http://127.0.0.1:8000` on the Docker host (or front with `tailscale serve` HTTPS on the homelab `siftlab VM`) and sign in with `SIFTLAB_ADMIN_PASSWORD`.
+1. Open `http://127.0.0.1:8000` on the Docker host (or front it with a private HTTPS reverse proxy such as `tailscale serve`) and sign in with `SIFTLAB_ADMIN_PASSWORD`.
 2. Create a scoped API key in `/settings` (shown once in a copy banner) for API scripts or `mcp_server/server.py`.
 3. Submit a URL in `/jobs`, inspect the captured snapshot in `/lab`, and save a reusable profile in `/profiles`.
 4. When finished, run `docker compose down` to stop and clean up containers.

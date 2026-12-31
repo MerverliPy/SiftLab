@@ -198,4 +198,4 @@ All notable changes to **SiftLab** will be documented in this file and published
 
 ### Upgrade / Deploy Notes
 - Copy `.env.example` to `.env`, generate secrets with `openssl rand -hex 32`, and run `docker compose up -d`.
-- Phase B (`docker-host` `siftlab VM` deployment) follows the `deployment-guardrails` guardrails in `docs/architecture.md`.
+- Phase B (self-hosted deployment) follows the deployment guardrails in `docs/architecture.md`.

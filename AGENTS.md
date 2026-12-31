@@ -1,10 +1,10 @@
 # SiftLab Agent Guidelines
 
 ## Environment & Test Verification
-- **Target runtime:** Python 3.12 (matches Docker, GitHub Actions `ubuntu-latest`, and `dev-host`).
-- **Primary verification host:** `$HOME/SiftLab` on `dev-host` (use `.venv/bin/pytest`). Always wrap test runs with a timeout (e.g., `timeout 45 .venv/bin/pytest -q`).
-- **Containerized Agent sandbox:** The repo is mounted at `/workspace/SiftLab` (host `.venv` is shadowed read-only); run verification via `PYTHONDONTWRITEBYTECODE=1 timeout 45 /opt/sandbox-py/siftlab-venv/bin/python -m pytest -q`.
-- **Windows dev host:** `workstation` (`C:\dev\SiftLab`) may trail `origin/main` or run an older Python; run `git pull --ff-only origin main` before local work and verify async/socket behavior on Python 3.12.
+- **Target runtime:** Python 3.12 (matches Docker, GitHub Actions `ubuntu-latest`, and the Linux dev host).
+- **Primary verification host:** `~/SiftLab` on the Linux dev host (use `.venv/bin/pytest`). Always wrap test runs with a timeout (e.g., `timeout 45 .venv/bin/pytest -q`).
+- **Containerized sandbox:** The repo is mounted at `/workspace/SiftLab` (host `.venv` is shadowed read-only); run verification via `PYTHONDONTWRITEBYTECODE=1 timeout 45 /opt/sandbox-py/siftlab-venv/bin/python -m pytest -q`.
+- **Windows dev host:** `C:\dev\SiftLab` may trail `origin/main` or run an older Python; run `git pull --ff-only origin main` before local work and verify async/socket behavior on Python 3.12.
 
 ## Coding Standards
 - **Zero new runtime deps in `siftlab-app` / `siftlab-browser`:** `mcp_server/` and `app/` stay stdlib/existing-dependency only unless explicitly approved in a spec.

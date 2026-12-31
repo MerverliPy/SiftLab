@@ -1,14 +1,14 @@
-# Agent Sandbox & SiftLab Session Remediation Plan (v2 — Optimized)
+# Sandboxed Session & SiftLab Remediation Plan (v2 — Optimized)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Eliminate the 25-turn / 115.3s latency, 13-call auxiliary token burn, host `.venv` trojanizing exposure, and 24 container `/tmp` HTTP 507 test failures observed in Agent session `<session-id>` without weakening Docker sandbox isolation or SiftLab's production 5 GiB disk guard.
+**Goal:** Eliminate the 25-turn / 115.3s latency, 13-call auxiliary token burn, host `.venv` exposure, and 24 container `/tmp` HTTP 507 test failures observed in agent session `<session-id>` without weakening Docker sandbox isolation or SiftLab's production 5 GiB disk guard.
 
-**Architecture:** Apply a four-phase, security-preserving remediation: (1) isolate `app.artifacts.shutil.disk_usage` in SiftLab's `tests/conftest.py` (preserving `app/config.py`'s 5 GiB default and explicit 507 tests) plus a 1-bullet `AGENTS.md` container note; (2) build a container-native Python 3.12 venv *inside* a one-shot `sandbox-image:desktop` container into `$HOME/.cache/sandbox` (solving host/container symlink and glibc ABI mismatches) and create an empty `0555` shadow dir for `/workspace/SiftLab/.venv`; (3) patch `~/.config/agent/config.yaml` on `dev-host` with `terminal.cwd: "/projects"`, `:ro` shadow + Python 3.12 mounts, `auxiliary.background_review.enabled: false`, and stratified auxiliary routing (fast non-reasoning model for `title_generation` only once verified, keeping `approval` on `the default model`); (4) only after live sandbox verification passes, revert the curator's §7 SiftLab/Docker workarounds from `codebase-inspection/SKILL.md`.
+**Architecture:** Apply a four-phase, security-preserving remediation: (1) isolate `app.artifacts.shutil.disk_usage` in SiftLab's `tests/conftest.py` (preserving `app/config.py`'s 5 GiB default and explicit 507 tests) plus a 1-bullet `AGENTS.md` container note; (2) build a container-native Python 3.12 venv *inside* a one-shot `sandbox-image:desktop` container into `$HOME/.cache/sandbox` (solving host/container symlink and glibc ABI mismatches) and create an empty `0555` shadow dir for `/workspace/SiftLab/.venv`; (3) patch `~/.config/agent/config.yaml` on `dev-host` with `terminal.cwd: "/workspace"`, `:ro` shadow + Python 3.12 mounts, `auxiliary.background_review.enabled: false`, and stratified auxiliary routing (fast non-reasoning model for `title_generation` only once verified, keeping `approval` on the existing default model); (4) only after live sandbox verification passes, revert the curator's §7 SiftLab/Docker workarounds from `codebase-inspection/SKILL.md`.
 
-**Tech Stack:** Python 3.12, pytest, `uv`, Docker (`sandbox-image:desktop`), Agent Agent v1.1.2 (`~/.config/agent/config.yaml`), Bash/SSH on `dev-host`.
+**Tech Stack:** Python 3.12, pytest, `uv`, Docker (`sandbox-image:desktop`), Agent v1.1.2 (`~/.config/agent/config.yaml`), Bash/SSH on `dev-host`.
 
-**Spec:** Multi-Council Debate (`CONVERGED`, 4 seats × 2 rounds) + 3-layer `skill-eval-creator` audit + `plan-critic-optimizer` v2 pass on Agent session `<session-id>`.
+**Spec:** Multi-Council Debate (`CONVERGED`, 4 seats × 2 rounds) + 3-layer `skill-eval-creator` audit + `plan-critic-optimizer` v2 pass on agent session `<session-id>`.
 
 ## Global Constraints
 
@@ -25,7 +25,7 @@
 - **Production default test stays untouched:** `tests/test_ssrf_proxy.py::test_v021_settings_defaults` must still assert `Settings.from_env().min_free_disk_bytes == 5_368_709_120` (do NOT set `MIN_FREE_DISK_BYTES=0` globally in `conftest.py`).
 - **Container-native Python 3.12 symlinks & glibc ABI:** Building the venv *inside* `sandbox-image:desktop` with `UV_PYTHON_INSTALL_DIR=/opt/sandbox-py/python` guarantees `/opt/sandbox-py/siftlab-venv/bin/python` resolves inside the container and runs cleanly under `:ro` with `PYTHONDONTWRITEBYTECODE=1`.
 - **Host `.venv` shadow blocks container writes:** Writing to `/workspace/SiftLab/.venv` inside the container fails with `Read-only file system`; host `$HOME/SiftLab/.venv` remains untouched.
-- **Verified Agent config schema keys:** Only write keys confirmed in `agent` source + validated by `agent doctor`; never guess `prompt_suggestion.enabled` without checking schema first.
+- **Verified agent config schema keys:** Only write keys confirmed in the agent source + validated by `agent doctor`; never guess `prompt_suggestion.enabled` without checking schema first.
 
 ---
 
@@ -62,18 +62,18 @@
 
 - [x] **Step 1 — Action:** On `dev-host`, create `$HOME/.cache/sandbox-empty-venv` (`chmod 555`) and `$HOME/.cache/sandbox`, then build the Python 3.12 venv **inside** a one-shot `sandbox-image:desktop` container with `$HOME/.cache/sandbox:/opt/sandbox-py:rw`:
   ```bash
-  mkdir -p $HOME/.cache/sandbox-empty-venv $HOME/.cache/sandbox
-  chmod 555 $HOME/.cache/sandbox-empty-venv
+  mkdir -p "$HOME/.cache/sandbox-empty-venv" "$HOME/.cache/sandbox"
+  chmod 555 "$HOME/.cache/sandbox-empty-venv"
   docker run --rm --user 1000:1000 \
-    -v $HOME/.cache/sandbox:/opt/sandbox-py:rw \
-    -v $HOME/SiftLab/requirements-dev.txt:/tmp/requirements-dev.txt:ro \
+    -v "$HOME/.cache/sandbox:/opt/sandbox-py:rw" \
+    -v "$HOME/SiftLab/requirements-dev.txt:/tmp/requirements-dev.txt:ro" \
     -e UV_PYTHON_INSTALL_DIR=/opt/sandbox-py/python \
     -e UV_CACHE_DIR=/tmp/uv-cache \
     sandbox-image:desktop \
     bash -lc 'uv venv /opt/sandbox-py/siftlab-venv --python 3.12 --python-preference only-managed && uv pip install --python /opt/sandbox-py/siftlab-venv/bin/python -r /tmp/requirements-dev.txt'
   ```
-  - **Verification Gate:** Throwaway `:ro` container test (`--user 1000:1000 --cap-drop ALL --tmpfs /tmp:rw,nosuid,size=512m -v $HOME/SiftLab:/workspace/SiftLab -v $HOME/.cache/sandbox-empty-venv:/workspace/SiftLab/.venv:ro -v $HOME/.cache/sandbox:/opt/sandbox-py:ro -w /workspace/SiftLab -e PYTHONDONTWRITEBYTECODE=1`) verifies: (a) `touch /workspace/SiftLab/.venv/x` fails with `Read-only file system`, (b) `/opt/sandbox-py/siftlab-venv/bin/python --version` prints `Python 3.12.x`, and (c) `timeout 60 /opt/sandbox-py/siftlab-venv/bin/python -m pytest -q` exits `0` with `213 passed, 2 skipped` and ZERO `507` errors in `<15s`.
-  - **Rollback:** `rm -rf $HOME/.cache/sandbox $HOME/.cache/sandbox-empty-venv` (host `$HOME/SiftLab/.venv` is never modified).
+  - **Verification Gate:** Throwaway `:ro` container test (`--user 1000:1000 --cap-drop ALL --tmpfs /tmp:rw,nosuid,size=512m -v "$HOME/SiftLab:/workspace/SiftLab" -v "$HOME/.cache/sandbox-empty-venv:/workspace/SiftLab/.venv:ro" -v "$HOME/.cache/sandbox:/opt/sandbox-py:ro" -w /workspace/SiftLab -e PYTHONDONTWRITEBYTECODE=1`) verifies: (a) `touch /workspace/SiftLab/.venv/x` fails with `Read-only file system`, (b) `/opt/sandbox-py/siftlab-venv/bin/python --version` prints `Python 3.12.x`, and (c) `timeout 60 /opt/sandbox-py/siftlab-venv/bin/python -m pytest -q` exits `0` with `213 passed, 2 skipped` and ZERO `507` errors in `<15s`.
+  - **Rollback:** `rm -rf "$HOME/.cache/sandbox" "$HOME/.cache/sandbox-empty-venv"` (host `$HOME/SiftLab/.venv` is never modified).
 
 ---
 
@@ -81,23 +81,23 @@
 
 **Files:**
 - Backup (host `dev-host`): `~/.config/agent/config.yaml.bak-20261228`
-- Modify (host `dev-host`): `$HOME/.config/agent/config.yaml`
+- Modify (host `dev-host`): `~/.config/agent/config.yaml`
 
 **Interfaces:**
 - Consumes: Passing Phase 2 container verification; `OPENAI_API_KEY` (already present in `~/.config/agent/.env`)
-- Produces: Hardened Agent config with `/projects` workdir, `:ro` `.venv` shadow + Python 3.12 mount, disabled autonomous `background_review` and `prompt_suggestions`, and `fast-model` on `title_generation`
+- Produces: Hardened agent config with `/workspace` workdir, `:ro` `.venv` shadow + Python 3.12 mount, disabled autonomous `background_review` and `prompt_suggestions`, and a fast non-reasoning model on `title_generation`
 
 - [x] **Step 1 — Action:** Back up `~/.config/agent/config.yaml` to `~/.config/agent/config.yaml.bak-20261228`. Apply ONLY these verified keys to `~/.config/agent/config.yaml`:
-  - `terminal.cwd: "/projects"`
+  - `terminal.cwd: "/workspace"`
   - Append to `terminal.docker_volumes`:
     - `"$HOME/.cache/sandbox-empty-venv:/workspace/SiftLab/.venv:ro"`
     - `"$HOME/.cache/sandbox:/opt/sandbox-py:ro"`
   - `display.prompt_suggestions: false` (verified in `agent/prompt_suggestion.py:70` — eliminates 46k cache-read suggestion call)
   - `auxiliary.background_review.enabled: false` (verified in `agent/background_review.py:322-323`)
   - `auxiliary.title_generation: { provider: "openai", model: "fast-model" }` (fast non-reasoning model via already-configured `OPENAI_API_KEY`; 0 reasoning tokens)
-  - *(Leave `auxiliary.approval` unset so it stays on `the default model`; leave `docker_mount_cwd_to_workspace: false` and `docker_run_as_host_user: true` untouched.)*
+  - *(Leave `auxiliary.approval` unset so it stays on the existing default model; leave `docker_mount_cwd_to_workspace: false` and `docker_run_as_host_user: true` untouched.)*
   - Run `agent doctor` and `systemctl --user restart agent-gateway.service`.
-  - **Verification Gate:** (a) `agent doctor` exits `0` with zero auxiliary/config warnings; (b) `systemctl --user is-active agent-gateway.service` returns `active`; (c) a fresh Agent session asking `"What is the current state of this project"` logs `0` `Ignoring TERMINAL_CWD` lines, `0` `background_review` calls, `0` `/tmp` venv rebuilds/`rm -rf` approvals, `<200` `title_generation` reasoning tokens, `<=8` tool calls, `<30s` wall time, and green `pytest` on the first run.
+  - **Verification Gate:** (a) `agent doctor` exits `0` with zero auxiliary/config warnings; (b) `systemctl --user is-active agent-gateway.service` returns `active`; (c) a fresh agent session asking `"What is the current state of this project"` logs `0` `Ignoring TERMINAL_CWD` lines, `0` `background_review` calls, `0` `/tmp` venv rebuilds/`rm -rf` approvals, `<200` `title_generation` reasoning tokens, `<=8` tool calls, `<30s` wall time, and green `pytest` on the first run.
   - **Rollback:** If `agent doctor` fails, `agent-gateway.service` fails to start, or the live test regresses: `cp -a ~/.config/agent/config.yaml.bak-20261228 ~/.config/agent/config.yaml && systemctl --user restart agent-gateway.service`.
 
 ---
@@ -113,5 +113,5 @@
 - Produces: Clean `pygount` LOC `codebase-inspection/SKILL.md` passing `validate_skill.py`
 
 - [x] **Step 1 — Action:** Only after Phase 3's Verification Gate passes, back up `SKILL.md` to `SKILL.md.curator-bak-20261228` and remove the curator's `§7 Project-state audit`, `Verifying tests in a sandbox...`, Pitfalls 5–7, and the `"current state"` bullet in `When to Use`, restoring `description` to `"Use when asked for LOC, language breakdown, codebase size, or code-vs-comment ratios."`.
-  - **Verification Gate:** `python3 validate_skill.py $HOME/.config/agent/skills/software-development/codebase-inspection` exits `0` with `[PASS]` (`0 errors, 0 warnings`), and a follow-up `"What is the current state of this project"` session still meets Phase 3 latency/tool-call targets without `§7`.
-  - **Rollback:** `cp -a $HOME/.config/agent/skills/software-development/codebase-inspection/SKILL.md.curator-bak-20261228 $HOME/.config/agent/skills/software-development/codebase-inspection/SKILL.md` if follow-up status queries regress (`>2` wasted discovery turns or missed version-drift checks).
+  - **Verification Gate:** `python3 validate_skill.py "$HOME/.config/agent/skills/software-development/codebase-inspection"` exits `0` with `[PASS]` (`0 errors, 0 warnings`), and a follow-up `"What is the current state of this project"` session still meets Phase 3 latency/tool-call targets without `§7`.
+  - **Rollback:** `cp -a "$HOME/.config/agent/skills/software-development/codebase-inspection/SKILL.md.curator-bak-20261228" "$HOME/.config/agent/skills/software-development/codebase-inspection/SKILL.md"` if follow-up status queries regress (`>2` wasted discovery turns or missed version-drift checks).

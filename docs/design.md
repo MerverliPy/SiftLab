@@ -11,7 +11,7 @@ SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser
 
 1. **Explain every fetch:** Never just say *"failed"* or *"success"*. Always show which tier ran (`HTTP`, `Dynamic`, `Stealth`), how long it took, HTTP status, and *why* it escalated.
 2. **Respect the target & the user's time:** Selector Lab tests against a **captured HTML snapshot** locally (instant, zero outbound requests).
-3. **Calm, zero-build UI:** Match the dark-slate aesthetic of **the homelab's Homepage** dashboard using server-rendered HTML + HTMX + self-hosted CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA or external CDN.
+3. **Calm, zero-build UI:** Match a dark-slate homelab dashboard aesthetic using server-rendered HTML + HTMX + self-hosted CSS. Fast on desktop and iPhone Safari without a heavy JavaScript SPA or external CDN.
 4. **Honest about limits:** CAPTCHAs and hard anti-bot gates render clearly as `Blocked` with diagnostic details rather than faking reliability.
 5. **API-first for automation & future channels:** Every UI button maps cleanly to `/api/v1/*`, making the `v0.2.0` optional Discord bot and MCP server thin adapters over the same platform.
 
@@ -31,7 +31,7 @@ SiftLab exists to replace brittle scripts, noisy HTML dumps, and runaway browser
 
 ## 3. Visual Design System
 
-Cohesive with **the homelab** (`#0F172A` dark slate, crisp borders, high-contrast status pills):
+Cohesive dark-slate palette (`#0F172A`, crisp borders, high-contrast status pills):
 
 | Token | Value / Usage |
 | :--- | :--- |

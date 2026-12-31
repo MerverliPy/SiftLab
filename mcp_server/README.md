@@ -30,12 +30,12 @@ install with `pip install -r mcp_server/requirements.txt`).
 - `siftlab_save_profile(name, description=None, target_url_pattern=None, selectors, item_selector=None, item_selector_type="css", profile_id=None)` *(creates on POST when `profile_id` is omitted, otherwise PATCHes; selectors support optional `attr`; null optional fields are omitted from the request)*
 - `siftlab_delete_profile(profile_id)` *(requires `profiles:write`)*
 
-## OpenCode config on `dev-host`
+## OpenCode config
 
 Add a local `stdio` MCP entry to the OpenCode config (for example
-`~/.config/opencode/opencode.json` on `dev-host`), pointing at the SiftLab clone
+`~/.config/opencode/opencode.json`), pointing at your SiftLab clone
 and its Python 3.12 virtualenv. This assumes OpenCode invokes `server.py` from
-the local clone at `$HOME/SiftLab` using `$HOME/SiftLab/.venv`
+the local clone at `/path/to/SiftLab` using `/path/to/SiftLab/.venv`
 (not a `uv`/`pipx` install); adjust the two paths if the clone lives elsewhere:
 
 ```json
@@ -45,8 +45,8 @@ the local clone at `$HOME/SiftLab` using `$HOME/SiftLab/.venv`
     "siftlab": {
       "type": "local",
       "command": [
-        "$HOME/SiftLab/.venv/bin/python",
-        "$HOME/SiftLab/mcp_server/server.py"
+        "/path/to/SiftLab/.venv/bin/python",
+        "/path/to/SiftLab/mcp_server/server.py"
       ],
       "enabled": true,
       "environment": {
@@ -66,7 +66,7 @@ OpenCode config file).
 ```bash
 SIFTLAB_BASE_URL=https://siftlab.example.com \
 SIFTLAB_API_KEY=sfl_... \
-$HOME/SiftLab/.venv/bin/python $HOME/SiftLab/mcp_server/server.py
+/path/to/SiftLab/.venv/bin/python /path/to/SiftLab/mcp_server/server.py
 
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"manual","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}

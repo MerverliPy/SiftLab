@@ -14,14 +14,14 @@ flowchart TB
     subgraph Clients["Clients"]
         UI_U["Human Operator<br/>(Web Browser)"]
         API_C["Scripts / AI Agents<br/>(Bearer sfl_... key)"]
-        HP["dev-host Homepage<br/>(Service Tile Link)"]
+        HP["Dashboard Tile<br/>(Service Link)"]
     end
 
-    subgraph Ingress["Private Ingress (Phase B: the homelab)"]
+    subgraph Ingress["Private Ingress (Phase B: Self-Hosted)"]
         TS["tailscale serve HTTPS<br/>https://siftlab.example.com/"]
     end
 
-    subgraph VM["Dedicated Host (docker-host siftlab VM or any Docker Host)"]
+    subgraph VM["Dedicated Host (Docker VM or any Docker Host)"]
         subgraph NetPub["Docker bridge: siftlab-edge"]
             APP["siftlab-app (FastAPI + HTMX)<br/>mem_limit: 1g · port 8000"]
         end
@@ -45,19 +45,19 @@ flowchart TB
 
 ---
 
-## 2. the homelab Deployment Topology (Phase B)
+## 2. Self-Hosted Deployment Topology (Phase B)
 
-SiftLab runs on **always-on `docker-host`** (`6-core CPU 6C/12T · GPU · host RAM · NVMe storage`) inside its own isolated VM—keeping `dev-host` (`dev VM`, 8 GB RAM) lightweight and avoiding any dependence on `workstation` (which sleeps when idle).
+SiftLab runs on a dedicated always-on Docker host (or VM) behind private ingress, so no public WAN ports are exposed.
 
 | Node / Layer | Spec / Setting | Purpose |
 | :--- | :--- | :--- |
-| **`docker-host` Host** | ~20 GiB RAM avail (pre-VM) · 1.71 TiB NVMe `storage-pool` | Hosts `siftlab VM` with ~14 GiB RAM still available. |
-| **`siftlab VM` (`siftlab`)** | Ubuntu 24.04 LTS · 4 vCPU (`host`) · 10 GB RAM · 80 GB NVMe thin (`virtio-scsi-single`, `discard=on`, `ssd=1`) | Runs Docker Engine + `SiftLab` Compose stack. |
-| **LAN Backbone** | `192.0.2.10/24` (gw `192.0.2.1`) | Direct 1 GbE link; L2-blocked from `docker-host:22,8006` matching `dev-host`. |
-| **Tailscale Mesh** | `lab-label` · `https://siftlab.example.com/` | Tailnet-only HTTPS via `tailscale serve`. Zero public WAN ports. |
-| **`dev-host` Homepage** | Clickable HTTPS tile in `Apps` tab | Opens SiftLab in its own tab (no iframe / no `reverse proxy` needed). |
+| **Docker Host** | Always-on Linux host with Docker Engine and sufficient RAM/disk | Runs the SiftLab Compose stack. |
+| **SiftLab VM (optional)** | Ubuntu 24.04 LTS · 4 vCPU · 10 GB RAM · 80 GB NVMe thin disk | Isolates Docker Engine + SiftLab Compose stack from other services. |
+| **LAN** | Private static IP on your LAN | Reachable only from your local network. |
+| **Private Ingress** | `tailscale serve` HTTPS · `https://siftlab.example.com/` | Tailnet-only HTTPS; zero public WAN ports. |
+| **Dashboard Link** | Clickable HTTPS service tile | Opens SiftLab in its own tab (no iframe needed). |
 
-> **Container RAM budget inside `siftlab VM`:** `siftlab-app` capped at `1g`, `siftlab-browser` capped at `4g` (configurable up to `6g` via `.env`), leaving ample headroom for OS page cache, Docker, and SQLite WAL checkpoints.
+> **Container RAM budget:** `siftlab-app` capped at `1g`, `siftlab-browser` capped at `4g` (configurable up to `6g` via `.env`), leaving ample headroom for OS page cache, Docker, and SQLite WAL checkpoints.
 
 ---
 
@@ -204,7 +204,7 @@ Bearer API keys require `Authorization: Bearer sfl_...` unless noted as Admin UI
 > **Atomic artifacts:** All files under `/data/artifacts/<job_id>/` are written to a temp file and atomically moved into place via `os.replace` (never stored as SQLite BLOBs). Exports use short-lived read queries so `-wal` checkpoints are never pinned.
 
 ### 7.2 Outbound SSRF Defense-in-Depth (Connect-Time IP-Pinning Proxy)
-Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, naive pre-flight URL checks fail against TTL=0 DNS rebinding and Chromium subresource/redirect bypasses. Outbound fetches enforce SSRF protection at **`connect()` time** (zero `NET_ADMIN` required, so rootless Docker & restricted VPS self-hosters keep working):
+Because a self-hosted SiftLab node typically sits on a private LAN or Tailscale mesh, naive pre-flight URL checks fail against TTL=0 DNS rebinding and Chromium subresource/redirect bypasses. Outbound fetches enforce SSRF protection at **`connect()` time** (zero `NET_ADMIN` required, so rootless Docker & restricted VPS self-hosters keep working):
 1. Allowed schemes: `http` and `https` only (rejects `file://`, `ftp://`, `gopher://`, etc.).
 2. **In-path IP-pinning HTTP/CONNECT egress proxy:** Resolves hostname once, validates every resolved IP against the blocklist, and dials the validated IP directly—eliminating DNS rebinding TOCTOU:
    - Loopback (`127.0.0.0/8`, `::1`)
@@ -253,7 +253,7 @@ Because `siftlab VM` sits on `192.0.2.0/24` and the `lab-label` Tailscale mesh, 
     - `ghcr.io/merverlipy/siftlab-app:<version>` + `:latest`
     - `ghcr.io/merverlipy/siftlab-browser:<version>` + `:latest`
     - Smoke-test published containers with four distinct random secrets, `/health` online check, disposable local HTML/JS fixture scrapes in `dynamic` and `stealth` tiers, `407` proxy-auth negative check, `browser → app:8000` `403` check, and default-deny SSRF block check, with unconditional teardown.
-  - **Self-Hosted Runner Evaluation:** For a **public** GitHub repo, do **not** attach PR checks from arbitrary forks to a `docker-host` self-hosted runner (untrusted PR code execution risk inside the homelab). Keep `pull_request` on free `ubuntu-latest`; optionally add an isolated, ephemeral self-hosted runner scoped **strictly** to trusted `push` on `main` / `tag v*` image builds.
+  - **Self-Hosted Runner Evaluation:** For a **public** GitHub repo, do **not** attach PR checks from arbitrary forks to a self-hosted runner (untrusted PR code execution risk inside the homelab). Keep `pull_request` on free `ubuntu-latest`; optionally add an isolated, ephemeral self-hosted runner scoped **strictly** to trusted `push` on `main` / `tag v*` image builds.
   - **GitHub Release:** Detailed release notes from `CHANGELOG.md` covering features, breaking changes, upgrade commands, and verification notes.
 
 ---

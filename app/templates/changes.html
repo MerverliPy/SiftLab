@@ -5,7 +5,7 @@
   <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
     <div>
       <h1 class="text-lg font-semibold text-white">Pull-Only Watches</h1>
-      <p class="text-xs text-slate-400">Pin baseline snapshots against DB retention and record structured field diffs between runs.</p>
+      <p class="text-xs text-slate-400">Pin baseline snapshots against DB retention and auto-diff completed checks. Watch diffs compare <span class="font-mono text-slate-300">row_index=0</span> (single-record) extracted fields.</p>
     </div>
     <a href="/api/v1/changes/feed.atom" class="px-3 py-1.5 rounded bg-card border border-line hover:border-accent text-xs font-mono text-accent">Atom Feed</a>
   </div>
@@ -45,13 +45,17 @@
 </div>
 
 <div class="bg-panel border border-line rounded-lg p-5">
-  <h2 class="text-sm font-semibold text-white mb-3">Change Inbox</h2>
+  <h2 class="text-sm font-semibold text-white mb-3">Change Inbox <span class="text-xs font-normal text-slate-400">(row_index=0 single-record diffs)</span></h2>
   <div class="space-y-3">
     {% for c in changes %}
     <div class="bg-canvas border border-line rounded-md p-3">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div class="text-xs text-white font-medium">{{ c.watch_name }} <span class="text-slate-400 font-mono">{{ c.created_at }}</span></div>
+        {% if c.current_job_exists %}
         <a href="/jobs/{{ c.current_job_id }}" class="text-xs font-mono text-accent hover:underline">Job {{ c.current_job_id }}</a>
+        {% else %}
+        <span class="text-xs font-mono text-slate-400">Job {{ c.current_job_id }} (pruned)</span>
+        {% endif %}
       </div>
       <div class="space-y-1 text-xs font-mono">
         {% for d in c.diff %}

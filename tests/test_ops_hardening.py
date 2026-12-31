@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from app.browser_client import HttpBrowserClient
 from app.config import Settings
 from app.interfaces import ArtifactStore, BrowserClient, JobStore
 from app.main import create_app
+from app.ssrf_proxy import SSRFEgressProxy
 from app.store import SqliteJobStore
 from browser_worker.worker_proc import SubprocessRegistry
 
@@ -280,6 +282,44 @@ def test_ui_renders_cancel_rerun_profile_actions_and_key_revoke_controls(tmp_pat
     assert settings.status_code == 200
     assert "new-key-banner" in settings.text
     assert "revokeApiKey(" in settings.text
+    assert 'id="keys-list"' in settings.text
+
+
+def test_settings_ui_renders_operational_security_fields_without_proxy_token(
+    tmp_path: Path, monkeypatch
+):
+    cfg = replace(
+        _make_settings(tmp_path),
+        job_retention_days=33,
+        trusted_proxies=("10.0.0.7", "127.0.0.1"),
+        ssrf_proxy_token="very-secret-proxy-token",
+    )
+
+    monkeypatch.setattr(
+        SSRFEgressProxy,
+        "stats",
+        lambda self: {
+            "active_connections": 7,
+            "max_connections": 64,
+            "active_hosts": 2,
+            "rejected_429": 3,
+            "rejected_431": 5,
+        },
+    )
+
+    app = create_app(cfg, start_background=False)
+    client = TestClient(app)
+    client.post("/login", data={"password": "test-password"})
+    resp = client.get("/settings")
+    assert resp.status_code == 200
+    text = resp.text
+    assert "33 days" in text
+    assert "10.0.0.7" in text
+    assert "Configured" in text
+    assert "7 / 64" in text
+    assert "3 / 5" in text
+    assert "createElement" in text
+    assert "very-secret-proxy-token" not in text
 
 
 def test_ui_serves_self_hosted_static_assets_without_external_cdns(tmp_path: Path):
@@ -442,6 +482,8 @@ def test_interfaces_match_concrete_methods():
                 "revoke_session_jti",
                 "is_session_jti_revoked",
                 "sweep_expired_revoked_sessions",
+                "create_jobs_batch",
+                "list_protected_job_ids",
             },
         ),
         (BrowserClient, HttpBrowserClient, {"health", "fetch", "cancel"}),

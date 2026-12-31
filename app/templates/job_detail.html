@@ -27,6 +27,7 @@
         <input type="hidden" name="url" value="{{ job.url }}" />
         <input type="hidden" name="mode" value="{{ job.mode }}" />
         <input type="hidden" name="profile_id" value="{{ job.profile_id or '' }}" />
+        <input type="hidden" name="wait_for_selector" value="{{ job.wait_for_selector or '' }}" />
         <button type="submit" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Re-run</button>
       </form>
       <a href="/lab?job_id={{ job.id }}" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Open in Selector Lab</a>

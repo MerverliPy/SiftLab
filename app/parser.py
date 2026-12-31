@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import os
@@ -210,7 +211,9 @@ def _select_direct(soup: BeautifulSoup, selector: str, sel_type: str) -> tuple[A
             return None, False, None
         first = matches[0]
         if isinstance(first, str):
-            wrapper = BeautifulSoup(f"<span>{first}</span>", "html.parser")
+            wrapper = BeautifulSoup(
+                f"<span>{html.escape(first)}</span>", "html.parser"
+            )
             return wrapper.find("span"), False, None
         parent = first.getparent()
         parent_meta = None

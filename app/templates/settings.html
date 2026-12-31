@@ -23,7 +23,7 @@
         <button type="button" onclick="copyNewKey()" class="px-2.5 py-1 rounded bg-accent text-slate-950 font-semibold">Copy</button>
       </div>
     </div>
-    <div class="space-y-2">
+    <div id="keys-list" class="space-y-2">
       {% for k in keys %}
       <div class="flex items-center justify-between text-xs bg-canvas border border-line rounded p-2.5">
         <div>
@@ -35,7 +35,7 @@
         {% endif %}
       </div>
       {% else %}
-      <div class="text-xs text-slate-400">No API keys created yet.</div>
+      <div id="keys-empty" class="text-xs text-slate-400">No API keys created yet.</div>
       {% endfor %}
     </div>
   </div>
@@ -52,6 +52,34 @@
     }
     document.getElementById('new-key-value').textContent = data.raw_key || '';
     document.getElementById('new-key-banner').classList.remove('hidden');
+    const keyList = document.getElementById('keys-list');
+    const emptyState = document.getElementById('keys-empty');
+    if (emptyState) emptyState.remove();
+    if (keyList) {
+      const row = document.createElement('div');
+      row.className = 'flex items-center justify-between text-xs bg-canvas border border-line rounded p-2.5';
+      const info = document.createElement('div');
+      const heading = document.createElement('div');
+      heading.className = 'text-white font-medium';
+      heading.appendChild(document.createTextNode((data.name || '') + ' '));
+      const prefix = document.createElement('span');
+      prefix.className = 'font-mono text-slate-400';
+      prefix.textContent = (data.key_prefix || '') + '…';
+      heading.appendChild(prefix);
+      info.appendChild(heading);
+      const scopes = document.createElement('div');
+      scopes.className = 'text-slate-400';
+      scopes.textContent = (data.scopes || []).join(', ');
+      info.appendChild(scopes);
+      row.appendChild(info);
+      const revoke = document.createElement('button');
+      revoke.type = 'button';
+      revoke.className = 'px-2.5 py-1 rounded bg-rose-950 border border-rose-700/60 text-rose-200 hover:bg-rose-900';
+      revoke.textContent = 'Revoke';
+      revoke.addEventListener('click', function() { revokeApiKey(data.id, data.name); });
+      row.appendChild(revoke);
+      keyList.prepend(row);
+    }
     form.reset();
   }
   async function copyNewKey() {
@@ -82,7 +110,12 @@
       <div class="flex justify-between"><span>/data Free Disk</span><span class="text-white">{{ "%.1f"|format(disk.free_bytes / 1073741824) }} GB</span></div>
       <div class="flex justify-between"><span>/data Used / Total Disk</span><span class="text-white">{{ "%.1f"|format(disk.used_bytes / 1073741824) }} GB / {{ "%.1f"|format(disk.total_bytes / 1073741824) }} GB</span></div>
       <div class="flex justify-between"><span>Private Networks (SSRF)</span><span class="text-white">{% if allow_private %}Allowed (opt-in){% else %}Blocked (default-deny){% endif %}</span></div>
+      <div class="flex justify-between"><span>Trusted Proxies</span><span class="text-white">{{ trusted_proxies | join(", ") if trusted_proxies else "None" }}</span></div>
+      <div class="flex justify-between"><span>SSRF Proxy Auth Token</span><span class="text-white">{% if ssrf_proxy_token_configured %}Configured{% else %}Not configured{% endif %}</span></div>
+      <div class="flex justify-between"><span>SSRF Proxy Connections</span><span class="text-white">{{ ssrf_proxy.active_connections }} / {{ ssrf_proxy.max_connections }}</span></div>
+      <div class="flex justify-between"><span>SSRF Proxy Rejected 429 / 431</span><span class="text-white">{{ ssrf_proxy.rejected_429 }} / {{ ssrf_proxy.rejected_431 }}</span></div>
       <div class="flex justify-between"><span>Artifact Retention</span><span class="text-white">{{ retention_days }} days</span></div>
+      <div class="flex justify-between"><span>Job DB Retention</span><span class="text-white">{{ job_retention_days }} days</span></div>
     </div>
     {% if disk_low %}
     <div class="text-xs text-amber-300 bg-amber-950 border border-amber-700/50 rounded-md px-3 py-2">Disk space under /data is below the configured minimum threshold.</div>

@@ -7,8 +7,10 @@ import csv
 import inspect
 import io
 import json
+import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -561,7 +563,7 @@ async def test_runner_sweeps_once_and_recovers_when_disk_frees_space(
         calls["has_free"] += 1
         return calls["has_free"] > 1
 
-    def fake_sweep_expired(retention_days: int) -> int:
+    def fake_sweep_expired(retention_days: int, protected_job_ids=None) -> int:
         assert retention_days == settings.artifact_retention_days
         assert threading.get_ident() != loop_thread
         calls["sweep"] += 1
@@ -615,7 +617,7 @@ async def test_runner_fails_cleanly_when_disk_stays_low(tmp_path: Path, monkeypa
         calls["has_free"] += 1
         return False
 
-    def fake_sweep_expired(retention_days: int) -> int:
+    def fake_sweep_expired(retention_days: int, protected_job_ids=None) -> int:
         assert retention_days == settings.artifact_retention_days
         assert threading.get_ident() != loop_thread
         calls["sweep"] += 1
@@ -671,7 +673,7 @@ async def test_runner_normal_job_succeeds_without_sweep_when_space_sufficient(
         calls["has_free"] += 1
         return True
 
-    def fake_sweep_expired(retention_days: int) -> int:
+    def fake_sweep_expired(retention_days: int, protected_job_ids=None) -> int:
         calls["sweep"] += 1
         return 0
 
@@ -1209,6 +1211,151 @@ async def test_runner_does_not_resurrect_fingerprint_for_profile_deleted_mid_job
     assert finished is not None
     assert finished["status"] == "completed"
     assert not (settings.adaptive_dir / f"{profile['id']}.json").exists()
+
+
+async def test_watch_auto_diff_runs_on_completed_jobs_only_and_offloads(
+    tmp_path: Path, monkeypatch
+):
+    settings = _make_settings(tmp_path)
+    store = SqliteJobStore(settings.db_path)
+    store.initialize()
+    artifacts = FileArtifactStore(settings.artifacts_dir)
+    profile = store.create_profile(
+        name="watch-price",
+        description="",
+        target_url_pattern="",
+        selectors=[
+            {
+                "name": "price",
+                "selector": ".price",
+                "type": "css",
+                "adaptive": True,
+            }
+        ],
+    )
+    watch = store.create_watch(
+        name="Price Watch",
+        url="https://example.com/item",
+        mode="http",
+        profile_id=profile["id"],
+    )
+
+    fetch_queue: list[dict[str, Any]] = []
+    prices = iter(["$10", "$15"])
+
+    async def fake_fetch(url: str, **kwargs: Any) -> dict[str, Any]:
+        outcome = fetch_queue.pop(0)
+        if outcome["ok"]:
+            price = next(prices)
+            outcome = {
+                **outcome,
+                "html": (
+                    "<html><body><span class='price'>"
+                    f"{price}</span><p>Enough body text.</p></body></html>"
+                ),
+            }
+        return outcome
+
+    monkeypatch.setattr(runner_module, "_fetch_tier1_http", fake_fetch)
+    runner = JobRunner(settings, store, artifacts, _FakeBrowserClient(), proxy_url=None)
+
+    loop_thread = threading.get_ident()
+    offloaded_watch_calls: list[int] = []
+    real_get_watch = store.get_watch
+
+    def checked_get_watch(watch_id: str) -> dict[str, Any] | None:
+        tid = threading.get_ident()
+        if tid != loop_thread:
+            offloaded_watch_calls.append(tid)
+        return real_get_watch(watch_id)
+
+    monkeypatch.setattr(store, "get_watch", checked_get_watch)
+
+    job1 = store.create_job(
+        "https://example.com/item",
+        mode="http",
+        profile_id=profile["id"],
+        watch_id=watch["id"],
+    )
+    fetch_queue.append(
+        {"ok": True, "status_code": 200, "final_url": job1["url"], "duration_ms": 5}
+    )
+    await runner._execute_job(job1)
+
+    first_watch = store.get_watch(watch["id"])
+    assert first_watch is not None
+    assert first_watch["baseline_job_id"] == job1["id"]
+    assert first_watch["last_job_id"] == job1["id"]
+    assert store.list_watch_changes() == []
+
+    job2 = store.create_job(
+        "https://example.com/item",
+        mode="http",
+        profile_id=profile["id"],
+        watch_id=watch["id"],
+    )
+    fetch_queue.append(
+        {"ok": True, "status_code": 200, "final_url": job2["url"], "duration_ms": 5}
+    )
+    await runner._execute_job(job2)
+
+    second_watch = store.get_watch(watch["id"])
+    assert second_watch is not None
+    assert second_watch["baseline_job_id"] == job1["id"]
+    assert second_watch["last_job_id"] == job2["id"]
+    changes = store.list_watch_changes()
+    assert len(changes) == 1
+    assert changes[0]["previous_job_id"] == job1["id"]
+    assert changes[0]["current_job_id"] == job2["id"]
+    assert changes[0]["diff"] == [
+        {"field": "price", "kind": "changed", "before": "$10", "after": "$15"}
+    ]
+
+    job3 = store.create_job(
+        "https://example.com/item",
+        mode="http",
+        profile_id=profile["id"],
+        watch_id=watch["id"],
+    )
+    fetch_queue.append(
+        {
+            "ok": False,
+            "status_code": 500,
+            "final_url": job3["url"],
+            "html": "",
+            "duration_ms": 5,
+            "error": "upstream exploded",
+        }
+    )
+    await runner._execute_job(job3)
+
+    assert store.get_job(job3["id"])["status"] == "failed"
+    final_watch = store.get_watch(watch["id"])
+    assert final_watch is not None
+    assert final_watch["last_job_id"] == job2["id"]
+    assert len(store.list_watch_changes()) == 1
+    assert offloaded_watch_calls
+    assert all(tid != loop_thread for tid in offloaded_watch_calls)
+
+
+def test_artifact_sweep_skips_protected_watch_baseline_and_last(tmp_path: Path):
+    artifacts = FileArtifactStore(tmp_path / "artifacts")
+    for job_id in ("job_baseline", "job_last", "job_old"):
+        artifacts.save_text(job_id, "content.md", f"# {job_id}")
+
+    old_ts = time.time() - (40 * 86400)
+    for job_id in ("job_baseline", "job_last", "job_old"):
+        job_dir = tmp_path / "artifacts" / job_id
+        os.utime(job_dir, (old_ts, old_ts))
+
+    removed = artifacts.sweep_expired(
+        retention_days=30,
+        protected_job_ids={"job_baseline", "job_last"},
+    )
+    assert removed == 1
+    assert artifacts.read_text("job_baseline", "content.md") == "# job_baseline"
+    assert artifacts.read_text("job_last", "content.md") == "# job_last"
+    assert artifacts.read_text("job_old", "content.md") is None
 
 
 

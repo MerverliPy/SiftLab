@@ -338,7 +338,7 @@ async def test_runner_loop_offloads_retention_sweep_to_thread(tmp_path: Path, mo
     swept = asyncio.Event()
     sweep_threads: list[int] = []
 
-    def fake_sweep(retention_days: int) -> int:
+    def fake_sweep(retention_days: int, protected_job_ids=None) -> int:
         sweep_threads.append(threading.get_ident())
         loop.call_soon_threadsafe(swept.set)
         return 0
@@ -403,7 +403,7 @@ async def test_runner_retention_sweep_also_sweeps_expired_jobs(tmp_path: Path, m
     artifact_retention: list[int] = []
     store_retention: list[int] = []
 
-    def fake_artifact_sweep(retention_days: int) -> int:
+    def fake_artifact_sweep(retention_days: int, protected_job_ids=None) -> int:
         artifact_threads.append(threading.get_ident())
         artifact_retention.append(retention_days)
         loop.call_soon_threadsafe(artifact_swept.set)

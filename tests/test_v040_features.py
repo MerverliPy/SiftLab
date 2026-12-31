@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.artifacts import FileArtifactStore
@@ -282,17 +284,163 @@ def test_watches_diff_retention_pinning_and_atom_feed(tmp_path: Path):
     assert d2.status_code == 200
     assert d2.json()["changed"] is True
     assert d2.json()["diff"][0]["after"] == "$15"
+    assert store.list_protected_job_ids() == {j1["id"], j2["id"]}
 
     # Changes UI & Atom feed
     page = client.get("/changes")
     assert page.status_code == 200
     assert "Price Watch" in page.text
     assert "$15" in page.text
+    assert "row_index=0" in page.text
+    assert "single-record" in page.text
 
     feed = client.get("/api/v1/changes/feed.atom")
     assert feed.status_code == 200
     assert "application/atom+xml" in feed.headers["content-type"]
     assert "Price Watch" in feed.text
+
+    # Pruned/missing job rows must not leave broken links; self-contained diffs still render.
+    conn = sqlite3.connect(settings.db_path)
+    try:
+        conn.execute("DELETE FROM jobs WHERE id = ?", (j2["id"],))
+        conn.commit()
+    finally:
+        conn.close()
+    pruned_page = client.get("/changes")
+    assert pruned_page.status_code == 200
+    assert f'href="/jobs/{j2["id"]}"' not in pruned_page.text
+    assert "pruned" in pruned_page.text.lower()
+    assert "$15" in pruned_page.text
+
+
+def test_store_create_jobs_batch_is_atomic(tmp_path: Path):
+    db_path = tmp_path / "siftlab.db"
+    store = SqliteJobStore(db_path)
+    store.initialize()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TRIGGER fail_forced_insert BEFORE INSERT ON jobs
+            WHEN NEW.url LIKE '%forced-failure%'
+            BEGIN
+                SELECT RAISE(ABORT, 'forced insert failure');
+            END;
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.create_jobs_batch(
+            [
+                {"url": "https://example.com/ok", "mode": "http", "parent_job_id": "batch_test"},
+                {
+                    "url": "https://example.com/forced-failure",
+                    "mode": "http",
+                    "parent_job_id": "batch_test",
+                },
+            ]
+        )
+    assert store.count_jobs() == 0
+
+    created = store.create_jobs_batch(
+        [
+            {"url": "https://example.com/a", "mode": "http", "parent_job_id": "batch_ok"},
+            {"url": "https://example.com/b", "mode": "dynamic", "parent_job_id": "batch_ok"},
+        ]
+    )
+    assert [job["url"] for job in created] == [
+        "https://example.com/a",
+        "https://example.com/b",
+    ]
+    assert [job["mode"] for job in created] == ["http", "dynamic"]
+    assert [job["parent_job_id"] for job in created] == ["batch_ok", "batch_ok"]
+
+
+def test_batch_quota_counts_only_cache_misses_and_inserts_atomically(tmp_path: Path, monkeypatch):
+    settings = _make_settings(
+        tmp_path,
+        allow_private_networks=True,
+        max_queued_jobs_per_key=2,
+    )
+    app = create_app(settings, start_background=False)
+    store = SqliteJobStore(settings.db_path)
+    raw_key, prefix, key_hash = generate_api_key()
+    key = store.create_api_key(
+        name="batcher",
+        key_prefix=prefix,
+        key_hash=key_hash,
+        scopes=["jobs:read", "jobs:write"],
+    )
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    client = TestClient(app)
+
+    cached_urls = [f"http://127.0.0.1:9/cached-{i}" for i in range(3)]
+    for url in cached_urls:
+        job = store.create_job(url, mode="http", created_by_key_id=key["id"])
+        store.finish_job(job["id"], status="completed", tier_used="http", http_status=200)
+
+    miss1, miss2, miss3 = [f"http://127.0.0.1:9/miss-{i}" for i in range(3)]
+
+    batch_calls: list[list[str]] = []
+    real_batch = SqliteJobStore.create_jobs_batch
+
+    def spy_batch(self, specs):
+        batch_calls.append([spec["url"] for spec in specs])
+        return real_batch(self, specs)
+
+    monkeypatch.setattr(SqliteJobStore, "create_jobs_batch", spy_batch)
+
+    first = client.post(
+        "/api/v1/jobs/batch",
+        json={
+            "urls": [cached_urls[0], miss1, cached_urls[1], miss2],
+            "mode": "http",
+            "max_age_s": 300,
+        },
+        headers=headers,
+    )
+    assert first.status_code == 201, first.text
+    body = first.json()
+    assert body["count"] == 4
+    assert [job.get("cache_hit", False) for job in body["jobs"]] == [
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert [job["url"] for job in body["jobs"]] == [
+        cached_urls[0],
+        miss1,
+        cached_urls[1],
+        miss2,
+    ]
+    assert batch_calls == [[miss1, miss2]]
+    assert store.count_active_jobs_for_key(key["id"]) == 2
+
+    # At the active cap, a fully cached batch is still allowed.
+    all_cached = client.post(
+        "/api/v1/jobs/batch",
+        json={"urls": [cached_urls[2]], "mode": "http", "max_age_s": 300},
+        headers=headers,
+    )
+    assert all_cached.status_code == 201, all_cached.text
+    assert all_cached.json()["jobs"][0]["cache_hit"] is True
+    assert len(batch_calls) == 1
+
+    # A cache miss that would exceed the active cap is rejected before insert.
+    over_cap = client.post(
+        "/api/v1/jobs/batch",
+        json={"urls": [miss3], "mode": "http", "max_age_s": 300},
+        headers=headers,
+    )
+    assert over_cap.status_code == 429
+    assert len(batch_calls) == 1
+    assert store.count_jobs(parent_job_id=None) >= 5
+    assert not any(job["url"] == miss3 for job in store.list_jobs(limit=100))
 
 
 def test_mcp_scrape_forwards_max_age_s():

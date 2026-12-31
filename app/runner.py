@@ -32,10 +32,29 @@ from app.ssrf_proxy import (
     SSRFBlockedError,
     async_validate_and_pin_host,
 )
-from app.store import SqliteJobStore
+from app.store import SqliteJobStore, compute_extraction_diff
 
 CANCELLED_BY_USER_ERROR = "Cancelled by user"
 logger = logging.getLogger("siftlab.runner")
+
+
+def _update_watch_after_completion(
+    store: SqliteJobStore, watch_id: str, job_id: str
+) -> None:
+    """Auto-diff completed watch jobs on row_index=0 and advance the watch state."""
+    watch = store.get_watch(watch_id)
+    if watch is None:
+        return
+    previous_job_id = watch.get("last_job_id")
+    if not previous_job_id:
+        store.update_watch_jobs(watch_id, job_id, job_id)
+        return
+    previous_fields = store.get_extraction_results(previous_job_id)
+    current_fields = store.get_extraction_results(job_id)
+    diff = compute_extraction_diff(previous_fields, current_fields)
+    if diff:
+        store.record_watch_change(watch_id, previous_job_id, job_id, diff)
+    store.update_watch_jobs(watch_id, job_id)
 
 
 def _has_missing_required_selector(
@@ -264,9 +283,13 @@ class JobRunner:
                     logger.warning("Reclaimed %d expired job lease(s)", reclaimed)
                 now = time.monotonic()
                 if self._last_sweep is None or (now - self._last_sweep) > 86400:
+                    protected_job_ids = await asyncio.to_thread(
+                        self.store.list_protected_job_ids
+                    )
                     await asyncio.to_thread(
                         self.artifacts.sweep_expired,
                         self.settings.artifact_retention_days,
+                        protected_job_ids=protected_job_ids,
                     )
                     await asyncio.to_thread(
                         self.store.sweep_expired_jobs,
@@ -592,9 +615,13 @@ class JobRunner:
                     "Disk space below min_free_disk_bytes=%d; sweeping expired artifacts",
                     self.settings.min_free_disk_bytes,
                 )
+                protected_job_ids = await asyncio.to_thread(
+                    self.store.list_protected_job_ids
+                )
                 await asyncio.to_thread(
                     self.artifacts.sweep_expired,
                     self.settings.artifact_retention_days,
+                    protected_job_ids=protected_job_ids,
                 )
                 has_space = await asyncio.to_thread(
                     self.artifacts.has_free_space, self.settings.min_free_disk_bytes
@@ -692,7 +719,7 @@ class JobRunner:
                     parsed["records"],
                 )
 
-        await asyncio.to_thread(
+        finished = await asyncio.to_thread(
             self.store.finish_job,
             job_id,
             status=final_state,
@@ -702,3 +729,13 @@ class JobRunner:
             error_summary=error_summary,
             worker_id=owner,
         )
+        watch_id = job.get("watch_id")
+        if finished and final_state == "completed" and watch_id:
+            try:
+                await asyncio.to_thread(
+                    _update_watch_after_completion, self.store, str(watch_id), job_id
+                )
+            except Exception:
+                logger.warning(
+                    "Watch auto-diff failed for job %s", job_id, exc_info=True
+                )

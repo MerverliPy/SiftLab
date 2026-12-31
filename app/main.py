@@ -498,14 +498,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
             raise HTTPException(status_code=507, detail=DISK_LOW_ERROR)
         key_id = auth["id"] if auth["role"] == "api_key" else None
-        if key_id is not None:
-            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
-            if active + len(body.urls) > cfg.max_queued_jobs_per_key:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Per-key queued job limit exceeded",
-                )
-        # Validate every URL and profile before creating any child job.
+        # Validate every URL and profile before any cache lookup or insert.
         resolved_targets: list[tuple[str, str | None, dict[str, Any] | None]] = []
         for raw_url in body.urls:
             url = raw_url.strip()
@@ -522,8 +515,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             resolved_pid, profile = await _resolve_profile(url, body.profile_id)
             resolved_targets.append((url, resolved_pid, profile))
         parent_job_id = f"batch_{uuid.uuid4().hex[:16]}"
-        created: list[dict[str, Any]] = []
-        for url, resolved_pid, profile in resolved_targets:
+        created: list[dict[str, Any] | None] = [None] * len(resolved_targets)
+        to_create: list[tuple[int, dict[str, Any]]] = []
+        for idx, (url, resolved_pid, profile) in enumerate(resolved_targets):
             if body.max_age_s and body.max_age_s > 0:
                 cached = await asyncio.to_thread(
                     store.find_fresh_completed_job,
@@ -536,22 +530,39 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                     profile_updated_at=profile.get("updated_at") if profile else None,
                 )
                 if cached is not None:
-                    created.append({**cached, "cache_hit": True})
+                    created[idx] = {**cached, "cache_hit": True}
                     continue
-            job = await asyncio.to_thread(
-                store.create_job,
-                url=url,
-                mode=body.mode,
-                profile_id=resolved_pid,
-                wait_for_selector=body.wait_for_selector,
-                created_by_key_id=key_id,
-                parent_job_id=parent_job_id,
+            to_create.append(
+                (
+                    idx,
+                    {
+                        "url": url,
+                        "mode": body.mode,
+                        "profile_id": resolved_pid,
+                        "wait_for_selector": body.wait_for_selector,
+                        "created_by_key_id": key_id,
+                        "parent_job_id": parent_job_id,
+                    },
+                )
             )
-            created.append(job)
+        if key_id is not None:
+            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
+            if active + len(to_create) > cfg.max_queued_jobs_per_key:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Per-key queued job limit exceeded",
+                )
+        if to_create:
+            inserted = await asyncio.to_thread(
+                store.create_jobs_batch, [spec for _, spec in to_create]
+            )
+            for (pos, _), job in zip(to_create, inserted, strict=True):
+                created[pos] = job
+        jobs = [job for job in created if job is not None]
         return {
             "parent_job_id": parent_job_id,
-            "count": len(created),
-            "jobs": created,
+            "count": len(jobs),
+            "jobs": jobs,
         }
 
     @app.get("/api/v1/jobs", dependencies=[Depends(scope_dep("jobs:read"))])
@@ -864,6 +875,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             profile_id=watch["profile_id"],
             wait_for_selector=watch["wait_for_selector"],
             created_by_key_id=key_id,
+            watch_id=watch_id,
         )
         return {"watch_id": watch_id, "job": job}
 
@@ -1165,6 +1177,10 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "keys": keys,
                 "allow_private": cfg.allow_private_networks,
                 "retention_days": cfg.artifact_retention_days,
+                "job_retention_days": cfg.job_retention_days,
+                "trusted_proxies": cfg.trusted_proxies,
+                "ssrf_proxy_token_configured": bool(cfg.ssrf_proxy_token),
+                "ssrf_proxy": proxy.stats(),
                 "disk": disk,
                 "disk_low": disk["free_bytes"] < cfg.min_free_disk_bytes,
                 "valid_scopes": sorted(VALID_SCOPES),

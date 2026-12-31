@@ -801,6 +801,26 @@ def test_ui_create_job_persists_wait_for_selector(tmp_path: Path, monkeypatch):
     assert len(jobs) == 1
     assert jobs[0]["wait_for_selector"] == ".product-price"
 
+    detail = client.get(f"/jobs/{jobs[0]['id']}")
+    assert detail.status_code == 200
+    assert 'name="wait_for_selector"' in detail.text
+    assert 'value=".product-price"' in detail.text
+
+    rerun = client.post(
+        "/ui/jobs",
+        data={
+            "url": "https://example.com/dynamic-price",
+            "mode": "dynamic",
+            "profile_id": "",
+            "wait_for_selector": ".product-price",
+        },
+        follow_redirects=False,
+    )
+    assert rerun.status_code == 303
+    rerun_jobs = store.list_jobs(limit=5)
+    assert len(rerun_jobs) == 2
+    assert rerun_jobs[0]["wait_for_selector"] == ".product-price"
+
 
 
 

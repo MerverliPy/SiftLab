@@ -246,6 +246,7 @@ class SqliteJobStore:
             "jobs": [
                 ("parent_job_id", "TEXT DEFAULT NULL"),
                 ("created_by_key_id", "TEXT DEFAULT NULL"),
+                ("watch_id", "TEXT DEFAULT NULL"),
             ],
         }
         for table, columns in migrations.items():
@@ -300,6 +301,47 @@ class SqliteJobStore:
             """
         )
 
+    @staticmethod
+    def _insert_job_row(
+        conn: sqlite3.Connection,
+        *,
+        url: str,
+        mode: str,
+        profile_id: str | None,
+        wait_for_selector: str | None,
+        max_attempts: int,
+        created_by_key_id: str | None,
+        parent_job_id: str | None,
+        watch_id: str | None,
+        now: str,
+    ) -> dict[str, Any]:
+        job_id = _new_id("job")
+        conn.execute(
+            """
+            INSERT INTO jobs (
+                id, url, mode, profile_id, wait_for_selector, status,
+                max_attempts, run_after, created_at, created_by_key_id,
+                parent_job_id, watch_id
+            )
+            VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                url,
+                mode,
+                profile_id,
+                wait_for_selector,
+                max_attempts,
+                now,
+                now,
+                created_by_key_id,
+                parent_job_id,
+                watch_id,
+            ),
+        )
+        row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return dict(row)
+
     def create_job(
         self,
         url: str,
@@ -309,33 +351,48 @@ class SqliteJobStore:
         max_attempts: int = 3,
         created_by_key_id: str | None = None,
         parent_job_id: str | None = None,
+        watch_id: str | None = None,
     ) -> dict[str, Any]:
-        job_id = _new_id("job")
         now = _utc_now()
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO jobs (
-                    id, url, mode, profile_id, wait_for_selector, status,
-                    max_attempts, run_after, created_at, created_by_key_id, parent_job_id
-                )
-                VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    url,
-                    mode,
-                    profile_id,
-                    wait_for_selector,
-                    max_attempts,
-                    now,
-                    now,
-                    created_by_key_id,
-                    parent_job_id,
-                ),
+            return self._insert_job_row(
+                conn,
+                url=url,
+                mode=mode,
+                profile_id=profile_id,
+                wait_for_selector=wait_for_selector,
+                max_attempts=max_attempts,
+                created_by_key_id=created_by_key_id,
+                parent_job_id=parent_job_id,
+                watch_id=watch_id,
+                now=now,
             )
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            return dict(row)
+
+    def create_jobs_batch(
+        self, jobs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Insert all supplied job specs inside a single BEGIN IMMEDIATE transaction."""
+        if not jobs:
+            return []
+        now = _utc_now()
+        created: list[dict[str, Any]] = []
+        with self._write_tx() as conn:
+            for spec in jobs:
+                created.append(
+                    self._insert_job_row(
+                        conn,
+                        url=spec["url"],
+                        mode=spec.get("mode", "auto"),
+                        profile_id=spec.get("profile_id"),
+                        wait_for_selector=spec.get("wait_for_selector"),
+                        max_attempts=int(spec.get("max_attempts", 3)),
+                        created_by_key_id=spec.get("created_by_key_id"),
+                        parent_job_id=spec.get("parent_job_id"),
+                        watch_id=spec.get("watch_id"),
+                        now=now,
+                    )
+                )
+        return created
 
     def count_active_jobs_for_key(self, key_id: str) -> int:
         with self._read_conn() as conn:
@@ -1047,6 +1104,20 @@ class SqliteJobStore:
             return int(cur.rowcount)
 
     # --- Pull-only watches & structured diffing ---
+    def list_protected_job_ids(self) -> set[str]:
+        """Return job IDs referenced as any watch baseline or latest job."""
+        with self._read_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT baseline_job_id AS job_id FROM watches
+                WHERE baseline_job_id IS NOT NULL
+                UNION
+                SELECT last_job_id AS job_id FROM watches
+                WHERE last_job_id IS NOT NULL
+                """
+            ).fetchall()
+            return {str(row["job_id"]) for row in rows}
+
     def create_watch(
         self,
         name: str,
@@ -1138,13 +1209,18 @@ class SqliteJobStore:
             return data
 
     def list_watch_changes(self, limit: int = 50, watch_id: str | None = None) -> list[dict[str, Any]]:
+        base_select = """
+            SELECT wc.*, w.name AS watch_name, w.url AS watch_url,
+                   CASE WHEN j.id IS NULL THEN 0 ELSE 1 END AS current_job_exists
+            FROM watch_changes wc
+            JOIN watches w ON w.id = wc.watch_id
+            LEFT JOIN jobs j ON j.id = wc.current_job_id
+        """
         with self._read_conn() as conn:
             if watch_id:
                 rows = conn.execute(
-                    """
-                    SELECT wc.*, w.name AS watch_name, w.url AS watch_url
-                    FROM watch_changes wc
-                    JOIN watches w ON w.id = wc.watch_id
+                    base_select
+                    + """
                     WHERE wc.watch_id = ?
                     ORDER BY wc.created_at DESC, wc.id DESC
                     LIMIT ?
@@ -1153,10 +1229,8 @@ class SqliteJobStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
-                    SELECT wc.*, w.name AS watch_name, w.url AS watch_url
-                    FROM watch_changes wc
-                    JOIN watches w ON w.id = wc.watch_id
+                    base_select
+                    + """
                     ORDER BY wc.created_at DESC, wc.id DESC
                     LIMIT ?
                     """,
@@ -1166,5 +1240,6 @@ class SqliteJobStore:
         for r in rows:
             d = dict(r)
             d["diff"] = json.loads(d.pop("diff_json"))
+            d["current_job_exists"] = bool(d.get("current_job_exists"))
             out.append(d)
         return out

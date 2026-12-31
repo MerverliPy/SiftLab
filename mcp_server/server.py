@@ -35,6 +35,7 @@ MARKDOWN_PREVIEW_MAX_BYTES = 4096
 MAX_MARKDOWN_PREVIEW_BYTES = 32768
 ARTIFACT_NAMES = frozenset({"html", "markdown", "json", "csv"})
 MISSING_REQUIRED_ARGUMENT_ERROR = "Missing or invalid required argument"
+INVALID_JSON_RESPONSE_ERROR = "Invalid JSON response from SiftLab API"
 
 TOOL_SCRAPE = "siftlab_scrape"
 TOOL_GET_JOB = "siftlab_get_job"
@@ -45,6 +46,7 @@ TOOL_LAB_TEST = "siftlab_lab_test"
 TOOL_LIST_PROFILES = "siftlab_list_profiles"
 TOOL_GET_PROFILE = "siftlab_get_profile"
 TOOL_SAVE_PROFILE = "siftlab_save_profile"
+TOOL_DELETE_PROFILE = "siftlab_delete_profile"
 
 TOOL_HANDLER_NAMES = {
     TOOL_SCRAPE: "_tool_scrape",
@@ -56,6 +58,7 @@ TOOL_HANDLER_NAMES = {
     TOOL_LIST_PROFILES: "_tool_list_profiles",
     TOOL_GET_PROFILE: "_tool_get_profile",
     TOOL_SAVE_PROFILE: "_tool_save_profile",
+    TOOL_DELETE_PROFILE: "_tool_delete_profile",
 }
 
 SELECTOR_SCHEMA: dict[str, Any] = {
@@ -143,6 +146,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": ["string", "null"],
                     "enum": [*sorted(VALID_JOB_STATUSES), None],
                 },
+                "search": {"type": ["string", "null"]},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "parent_job_id": {"type": ["string", "null"]},
             },
         },
     },
@@ -233,6 +239,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
+                "description": {"type": ["string", "null"]},
+                "target_url_pattern": {"type": ["string", "null"]},
                 "selectors": {"type": "array", "items": SELECTOR_SCHEMA},
                 "item_selector": {"type": ["string", "null"]},
                 "item_selector_type": {
@@ -243,6 +251,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "profile_id": {"type": ["string", "null"]},
             },
             "required": ["name", "selectors"],
+        },
+    },
+    {
+        "name": TOOL_DELETE_PROFILE,
+        "description": "Delete a SiftLab extraction profile by ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"profile_id": {"type": "string"}},
+            "required": ["profile_id"],
         },
     },
 ]
@@ -428,7 +445,7 @@ class SiftLabMcpServer:
         try:
             return response.json()
         except ValueError as exc:
-            raise ToolError("Invalid JSON response from SiftLab API") from exc
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR) from exc
 
     @staticmethod
     def _response_detail(response: httpx.Response) -> str:
@@ -480,16 +497,30 @@ class SiftLabMcpServer:
                 raise ToolError("Invalid max_age_s; must be a non-negative integer")
             job_request["max_age_s"] = max_age_s
 
-        created = self._request_json(
+        create_response = self._request(
             "POST", "/api/v1/jobs", json_body=job_request
         )
+        try:
+            created = create_response.json()
+        except ValueError as exc:
+            raise ToolError(INVALID_JSON_RESPONSE_ERROR) from exc
         job_id = created.get("id") if isinstance(created, dict) else None
         if not isinstance(job_id, str) or not job_id:
             raise ToolError("Job creation response missing job id")
+        cache_hit = (
+            create_response.headers.get("X-SiftLab-Cache", "").strip().lower()
+            == "hit"
+        )
+        if isinstance(created, dict) and created.get("cache_hit") is True:
+            cache_hit = True
 
         job, timed_out = self._poll_job(job_id, float(poll_timeout_s))
         summary = self._job_summary(
-            job, fallback_job_id=job_id, fallback_url=url, fallback_mode=mode
+            job,
+            fallback_job_id=job_id,
+            fallback_url=url,
+            fallback_mode=mode,
+            cache_hit=cache_hit,
         )
         if timed_out:
             raise ToolError(
@@ -544,6 +575,7 @@ class SiftLabMcpServer:
         fallback_job_id: str,
         fallback_url: str,
         fallback_mode: str,
+        cache_hit: bool = False,
     ) -> dict[str, Any]:
         items = job.get("items") or []
         return {
@@ -551,6 +583,7 @@ class SiftLabMcpServer:
             "url": job.get("url", fallback_url),
             "mode": job.get("mode", fallback_mode),
             "status": job.get("status"),
+            "cache_hit": cache_hit,
             "profile_id": job.get("profile_id"),
             "tier_used": job.get("tier_used"),
             "http_status": job.get("http_status"),
@@ -579,6 +612,23 @@ class SiftLabMcpServer:
                     f"Invalid argument status; expected one of {', '.join(sorted(VALID_JOB_STATUSES))}"
                 )
             params["status"] = status
+        if "search" in arguments and arguments["search"] is not None:
+            search = arguments["search"]
+            if not isinstance(search, str):
+                raise ToolError("Invalid argument search; must be a string")
+            params["search"] = search
+        if "offset" in arguments and arguments["offset"] is not None:
+            params["offset"] = self._require_int(arguments, "offset", 0)
+        if (
+            "parent_job_id" in arguments
+            and arguments["parent_job_id"] is not None
+        ):
+            parent_job_id = arguments["parent_job_id"]
+            if not isinstance(parent_job_id, str):
+                raise ToolError(
+                    "Invalid argument parent_job_id; must be a string"
+                )
+            params["parent_job_id"] = parent_job_id
         return self._request_json("GET", "/api/v1/jobs", params=params)
 
     def _tool_cancel_job(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -668,6 +718,16 @@ class SiftLabMcpServer:
         if profile_id is not None and not isinstance(profile_id, str):
             raise ToolError("Invalid profile_id; must be a string")
         body: dict[str, Any] = {"name": name, "selectors": selectors}
+        # Nullable schema fields treat null as "omit" (create defaults / PATCH unchanged)
+        # because the API rejects explicit null for these columns.
+        for key in ("description", "target_url_pattern"):
+            if key in arguments:
+                value = arguments[key]
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    raise ToolError(f"Invalid {key}; must be a string")
+                body[key] = value
         if profile_id is None:
             body["item_selector"] = arguments.get("item_selector")
             body["item_selector_type"] = (
@@ -684,6 +744,10 @@ class SiftLabMcpServer:
         return self._request_json(
             "PATCH", f"/api/v1/profiles/{profile_id}", json_body=body
         )
+
+    def _tool_delete_profile(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        profile_id = self._require_string(arguments, "profile_id")
+        return self._request_json("DELETE", f"/api/v1/profiles/{profile_id}")
 
     @staticmethod
     def _require_string(arguments: dict[str, Any], key: str) -> str:

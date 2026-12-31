@@ -464,6 +464,22 @@ def test_xpath_element_preserves_fingerprint_metadata_and_text_skips_save(tmp_pa
     assert "label" not in fp_data
 
 
+def test_xpath_string_values_keep_html_characters_literal():
+    selectors = [
+        {"name": "literal_tag", "selector": "//div[@class='pricing']/span/text()", "type": "xpath", "adaptive": False},
+        {"name": "comparison", "selector": "//div[@class='pricing']/b/text()", "type": "xpath", "adaptive": False},
+    ]
+    html = (
+        '<html><body><div class="pricing">'
+        "<span>&lt;b&gt;literal&lt;/b&gt; &amp; stuff</span>"
+        "<b>1 &lt; 2 &amp; 3 &gt; 2</b>"
+        "</div></body></html>"
+    )
+    res = extract_fields(html=html, selectors=selectors, adaptive_dir=None, auto_save=False)
+    assert res["literal_tag"]["value"] == "<b>literal</b> & stuff"
+    assert res["comparison"]["value"] == "1 < 2 & 3 > 2"
+
+
 def test_parser_does_not_keep_dead_scrapling_adaptor_import():
     assert not hasattr(parser_module, "_ScraplingAdaptor")
 

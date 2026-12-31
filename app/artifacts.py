@@ -73,13 +73,20 @@ class FileArtifactStore:
         truncated = end < total_bytes
         return chunk, total_bytes, truncated
 
-    def sweep_expired(self, retention_days: int) -> int:
+    def sweep_expired(
+        self,
+        retention_days: int,
+        protected_job_ids: set[str] | None = None,
+    ) -> int:
         cutoff = time.time() - (retention_days * 86400)
+        protected = protected_job_ids or set()
         removed = 0
         if not self.base_dir.exists():
             return 0
         for entry in self.base_dir.iterdir():
             if not entry.is_dir():
+                continue
+            if entry.name in protected:
                 continue
             try:
                 if entry.stat().st_mtime < cutoff:

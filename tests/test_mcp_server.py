@@ -20,6 +20,7 @@ EXPECTED_TOOLS = {
     "siftlab_list_profiles",
     "siftlab_get_profile",
     "siftlab_save_profile",
+    "siftlab_delete_profile",
     "siftlab_lab_test",
     "siftlab_list_jobs",
     "siftlab_cancel_job",
@@ -225,6 +226,57 @@ def test_scrape_creates_job_polls_with_bounded_backoff_and_returns_preview():
     assert payload["markdown_preview"] == "# Hello\n\nBody"
     assert payload["markdown_truncated"] is True
     assert payload["markdown_total_bytes"] == 9999
+    assert payload["cache_hit"] is False
+
+
+def test_scrape_forwards_cache_hit_from_response_body_or_header():
+    calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v1/jobs":
+            calls[0] += 1
+            if calls[0] == 1:
+                return httpx.Response(
+                    200,
+                    json={"id": "job_cached_body", "status": "completed", "cache_hit": True},
+                )
+            return httpx.Response(
+                200,
+                json={"id": "job_cached_header", "status": "completed"},
+                headers={"X-SiftLab-Cache": "hit"},
+            )
+        if request.method == "GET" and request.url.path.startswith("/api/v1/jobs/job_cached_"):
+            job_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "id": job_id,
+                    "url": "https://example.com/cached",
+                    "mode": "http",
+                    "status": "completed",
+                    "fields": {},
+                    "items": [],
+                    "attempts": [],
+                },
+            )
+        if request.method == "GET" and request.url.path.endswith("/artifacts/markdown"):
+            return httpx.Response(
+                200,
+                text="# cached",
+                headers={"X-SiftLab-Truncated": "false", "X-SiftLab-Total-Bytes": "8"},
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _, fake_sleep, fake_mono = _make_fake_clock()
+    server = _make_server(handler, sleep=fake_sleep, monotonic=fake_mono)
+    body_hit = _tool_payload(
+        _call_tool(server, "siftlab_scrape", {"url": "https://example.com/cached"})
+    )
+    header_hit = _tool_payload(
+        _call_tool(server, "siftlab_scrape", {"url": "https://example.com/cached"})
+    )
+    assert body_hit["cache_hit"] is True
+    assert header_hit["cache_hit"] is True
 
 
 def test_scrape_forwards_optional_mode_profile_and_selector():
@@ -460,6 +512,8 @@ def test_profile_read_and_save_create_and_patch():
             "siftlab_save_profile",
             {
                 "name": "listing",
+                "description": "Product listings",
+                "target_url_pattern": "https://shop.example.com/*",
                 "selectors": selectors,
                 "item_selector": ".card",
             },
@@ -470,6 +524,8 @@ def test_profile_read_and_save_create_and_patch():
     assert post_request.method == "POST"
     assert json.loads(post_request.content.decode()) == {
         "name": "listing",
+        "description": "Product listings",
+        "target_url_pattern": "https://shop.example.com/*",
         "selectors": selectors,
         "item_selector": ".card",
         "item_selector_type": "css",
@@ -481,6 +537,8 @@ def test_profile_read_and_save_create_and_patch():
             "siftlab_save_profile",
             {
                 "name": "listing",
+                "description": "Updated listings",
+                "target_url_pattern": "https://shop.example.com/v2/*",
                 "selectors": selectors,
                 "item_selector": ".card",
                 "item_selector_type": "xpath",
@@ -494,6 +552,8 @@ def test_profile_read_and_save_create_and_patch():
     assert patch_request.url.path == "/api/v1/profiles/prof_1"
     assert json.loads(patch_request.content.decode()) == {
         "name": "listing",
+        "description": "Updated listings",
+        "target_url_pattern": "https://shop.example.com/v2/*",
         "selectors": selectors,
         "item_selector": ".card",
         "item_selector_type": "xpath",
@@ -538,6 +598,47 @@ def test_profile_read_and_save_create_and_patch():
         "selectors": selectors,
         "item_selector": None,
     }
+
+    null_optional = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_save_profile",
+            {
+                "name": "listing",
+                "description": None,
+                "target_url_pattern": None,
+                "selectors": selectors,
+                "profile_id": "prof_1",
+            },
+        )
+    )
+    assert null_optional == stored_profile
+    null_request = requests[6]
+    assert json.loads(null_request.content.decode()) == {
+        "name": "listing",
+        "selectors": selectors,
+    }
+
+
+def test_siftlab_delete_profile_calls_delete_endpoint():
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "DELETE" and request.url.path == "/api/v1/profiles/prof_1":
+            return httpx.Response(200, json={"deleted": True, "id": "prof_1"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    server = _make_server(handler)
+    payload = _tool_payload(
+        _call_tool(server, "siftlab_delete_profile", {"profile_id": "prof_1"})
+    )
+    assert payload == {"deleted": True, "id": "prof_1"}
+    assert len(requests) == 1
+
+    missing = _call_tool(server, "siftlab_delete_profile", {})
+    assert missing["result"]["isError"] is True
+    assert len(requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -651,11 +752,18 @@ def test_tools_list_includes_v030_parity_tools_and_attr_schema():
     assert listed is not None
     by_name = {tool["name"]: tool for tool in listed["result"]["tools"]}
     assert EXPECTED_TOOLS.issubset(by_name.keys())
-    save_sel_props = by_name["siftlab_save_profile"]["inputSchema"]["properties"]["selectors"]["items"]["properties"]
+    save_props = by_name["siftlab_save_profile"]["inputSchema"]["properties"]
+    save_sel_props = save_props["selectors"]["items"]["properties"]
     lab_sel_props = by_name["siftlab_lab_test"]["inputSchema"]["properties"]["selectors"]["items"]["properties"]
     assert "attr" in save_sel_props
     assert "attr" in lab_sel_props
     assert "preview_max_bytes" in by_name["siftlab_scrape"]["inputSchema"]["properties"]
+    assert "description" in save_props
+    assert "target_url_pattern" in save_props
+    list_props = by_name["siftlab_list_jobs"]["inputSchema"]["properties"]
+    assert {"search", "offset", "parent_job_id"}.issubset(list_props)
+    assert "siftlab_delete_profile" in by_name
+    assert "profile_id" in by_name["siftlab_delete_profile"]["inputSchema"]["properties"]
 
 
 def test_siftlab_lab_test_posts_to_lab_endpoint_with_attr_and_auto_save_false_default():
@@ -727,15 +835,37 @@ def test_siftlab_list_jobs_and_cancel_job():
         raise AssertionError(f"Unexpected request: {request.method} {request.url}")
 
     server = _make_server(handler)
-    listed = _tool_payload(_call_tool(server, "siftlab_list_jobs", {"limit": 10, "status": "completed"}))
+    listed = _tool_payload(
+        _call_tool(
+            server,
+            "siftlab_list_jobs",
+            {
+                "limit": 10,
+                "status": "completed",
+                "search": "alpha",
+                "offset": 5,
+                "parent_job_id": "batch_1",
+            },
+        )
+    )
     assert listed == [{"id": "job_1", "status": "completed"}]
     assert requests[0].url.params["limit"] == "10"
     assert requests[0].url.params["status"] == "completed"
+    assert requests[0].url.params["search"] == "alpha"
+    assert requests[0].url.params["offset"] == "5"
+    assert requests[0].url.params["parent_job_id"] == "batch_1"
 
     cancelled = _tool_payload(_call_tool(server, "siftlab_cancel_job", {"job_id": "job_1"}))
     assert cancelled == {"cancelled": True, "id": "job_1"}
 
-    for bad_args in ({"limit": 0}, {"limit": 201}, {"status": "bogus"}):
+    for bad_args in (
+        {"limit": 0},
+        {"limit": 201},
+        {"status": "bogus"},
+        {"offset": -1},
+        {"search": 123},
+        {"parent_job_id": 123},
+    ):
         bad = _call_tool(server, "siftlab_list_jobs", bad_args)
         assert bad["result"]["isError"] is True
 

@@ -520,9 +520,31 @@ def test_release_workflow_smoke_covers_live_browser_proxy_and_ssrf_gates():
     assert "SIFTLAB_RUN_LIVE_BROWSER_TESTS" not in ci
 
 
+def test_release_workflow_promotes_latest_only_after_smoke():
+    """:latest must move only for a build that already passed the smoke test."""
+    root = Path(__file__).resolve().parent.parent
+    release = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    build_section, sep, _tail = release.partition("Smoke test published containers")
+    assert sep, "release workflow must keep its smoke test step"
+    assert ":latest" not in build_section, (
+        "Build steps must not push :latest before the smoke test runs"
+    )
+
+    smoke_idx = release.index("Smoke test published containers")
+    promote_idx = release.index("Promote :latest")
+    release_idx = release.index("Create GitHub Release")
+    assert smoke_idx < promote_idx < release_idx, (
+        ":latest promotion must run after smoke and before the GitHub Release"
+    )
+    assert "docker buildx imagetools create" in release, (
+        "Promotion must copy the tested manifest instead of rebuilding"
+    )
+
+
 def test_package_versions_are_aligned():
     assert app.__version__ == browser_worker.__version__ == mcp_server_server.SERVER_VERSION
-    assert app.__version__ == "0.5.3"
+    assert app.__version__ == "0.6.0"
 
 
 def test_interfaces_match_concrete_methods():

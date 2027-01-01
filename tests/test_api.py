@@ -187,6 +187,41 @@ def test_per_key_queue_cap_429_and_admin_exempt(tmp_path: Path):
     assert client.post("/api/v1/jobs", json=payload).status_code == 201
 
 
+def test_watch_check_respects_per_key_queue_cap(tmp_path: Path):
+    """Watch checks must honor the same per-key cap as ordinary job creation."""
+    cfg = replace(
+        _make_settings(tmp_path),
+        allow_private_networks=True,
+        max_queued_jobs_per_key=1,
+    )
+    app = create_app(cfg, start_background=False)
+    store = SqliteJobStore(cfg.db_path)
+    client = TestClient(app)
+
+    client.post("/login", data={"password": "test-password"})
+    client.headers["Origin"] = "http://testserver"
+    watch = store.create_watch(name="cap-watch", url="http://127.0.0.1:9/")
+    key_resp = client.post(
+        "/api/v1/keys", data={"name": "watcher", "scopes": ["jobs:write", "jobs:read"]}
+    )
+    assert key_resp.status_code == 201
+    raw_key = key_resp.json()["raw_key"]
+    client.cookies.clear()
+
+    headers = {"Authorization": f"Bearer {raw_key}"}
+    payload = {"url": "http://127.0.0.1:9/", "mode": "http"}
+    assert client.post("/api/v1/jobs", json=payload, headers=headers).status_code == 201
+
+    # The key is at its cap; a watch check must not bypass it.
+    capped = client.post(f"/api/v1/watches/{watch['id']}/check", headers=headers)
+    assert capped.status_code == 429, "Watch check must respect max_queued_jobs_per_key"
+    assert capped.json()["detail"] == "Per-key queued job limit exceeded"
+
+    # Admin session stays exempt, matching the jobs endpoint semantics.
+    client.post("/login", data={"password": "test-password"})
+    assert client.post(f"/api/v1/watches/{watch['id']}/check").status_code == 201
+
+
 def test_profile_get_and_partial_patch(tmp_path: Path):
     cfg = _make_settings(tmp_path)
     app = create_app(cfg, start_background=False)

@@ -411,6 +411,14 @@ def test_job_detail_polling_script_has_no_redeclarable_bindings(tmp_path: Path):
     )
 
 
+def test_rejected_submission_moves_the_url_off_the_post_endpoint(tmp_path: Path):
+    """A rejected submission renders at POST /ui/jobs; correct the URL so a
+    refresh re-GETs the page instead of offering to re-submit the form."""
+    resp = _client(tmp_path).get("/jobs")
+    assert "location.pathname === '/ui/jobs'" in resp.text
+    assert "history.replaceState" in resp.text
+
+
 def test_css_lets_form_controls_shrink_and_stacks_lab_rows_on_mobile(tmp_path: Path):
     """Intrinsic input widths must not push the page wider than the viewport."""
     css = _client(tmp_path).get("/static/siftlab.css").text

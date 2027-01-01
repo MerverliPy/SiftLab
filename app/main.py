@@ -34,6 +34,7 @@ from app.auth import (
 )
 from app.browser_client import HttpBrowserClient
 from app.config import Settings
+from app.error_text import RESOLUTION_PREFIXES, plain_error_summary
 from app.parser import (
     ATTR_NAME_RE,
     InvalidSelectorError,
@@ -869,6 +870,15 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
         key_id = auth["id"] if auth["role"] == "api_key" else None
+        if key_id is not None:
+            # Same best-effort per-key cap as POST /api/v1/jobs: watch checks
+            # must not offer an uncapped route into the queue.
+            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
+            if active >= cfg.max_queued_jobs_per_key:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Per-key queued job limit exceeded",
+                )
         job = await asyncio.to_thread(
             store.create_job,
             url=watch["url"],
@@ -941,6 +951,21 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         return Response(content=xml, media_type="application/atom+xml; charset=utf-8")
 
     # --- Dark-Slate HTMX Web UI ---
+    def ui_submission_error(exc: SSRFBlockedError) -> str:
+        """Frame an SSRF rejection for the UI without mislabeling resolution failures.
+
+        A typo'd or unreachable domain is not a security block; genuine policy
+        rejections keep the Blocked framing. The API keeps its own wording
+        (``SSRF blocked: ...``), which the release smoke test asserts.
+        """
+        detail = str(exc)
+        if detail.startswith(RESOLUTION_PREFIXES):
+            return (
+                "Couldn't resolve the domain name - check the URL for typos. "
+                f"Technical detail: {detail}"
+            )
+        return f"Blocked: {detail}"
+
     async def render_jobs_page(
         request: Request,
         *,
@@ -1043,7 +1068,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             # Jinja escapes the message when rendering the error region.
             return await render_jobs_page(
                 request,
-                error=f"Blocked: {exc}",
+                error=ui_submission_error(exc),
                 error_status=400,
             )
         job = await asyncio.to_thread(
@@ -1089,6 +1114,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         raw_html_slice = cast(tuple[bytes, int, bool] | None, raw_slice)
         raw_html = raw_html_slice[0].decode("utf-8", errors="replace") if raw_html_slice else ""
         json_text_str = cast(str | None, json_text)
+        error_summary = str(job.get("error_summary") or "")
         artifacts_pruned = bool(
             job.get("status") == "completed"
             and not (markdown or json_text_str or csv_text or raw_html)
@@ -1119,6 +1145,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "raw_html": raw_html,
                 "artifacts_pruned": artifacts_pruned,
                 "retention_days": cfg.artifact_retention_days,
+                "error_summary": error_summary,
+                "error_plain": plain_error_summary(error_summary),
             },
         )
 

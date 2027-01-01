@@ -113,9 +113,12 @@ CONTRAST_SELECTORS = [
 ]
 
 
-def check_page(page, path: str, label: str) -> None:
-    page.goto(BASE_URL + path, wait_until="domcontentloaded")
+def check_page(page, path: str, label: str, expected_status: int = 200) -> None:
+    response = page.goto(BASE_URL + path, wait_until="domcontentloaded")
     page.wait_for_timeout(400)
+    status = response.status if response is not None else 0
+    if status != expected_status:
+        issue(f"status:{label}", f"{path} returned HTTP {status}, expected {expected_status}")
     theme = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
 
     overflow = page.evaluate(JS_OVERFLOW)
@@ -166,8 +169,16 @@ def main() -> None:
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         page = context.new_page()
         console_errors: list[str] = []
-        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+        page.on(
+            "console",
+            lambda m: console_errors.append(m.text)
+            if m.type == "error" and "Failed to load resource" not in (m.text or "")
+            else None,
+        )
         page.on("pageerror", lambda e: console_errors.append(str(e)))
+
+        # Login page (pre-auth) - failure-state coverage
+        check_page(page, "/login", "pre-login")
 
         # Login
         page.goto(BASE_URL + "/", wait_until="domcontentloaded")
@@ -178,6 +189,27 @@ def main() -> None:
 
         # Create a job so job detail and Lab have data
         page.goto(BASE_URL + "/jobs", wait_until="domcontentloaded")
+
+        # A rejected submission must re-render the jobs page with an announced
+        # inline error - not a bare fragment, and not framed as a security block.
+        page.fill('input[name="url"]', "http://does-not-exist.invalid/")
+        page.click('#form-immediate button[type="submit"]')
+        page.wait_for_selector("#job-form-error", state="visible", timeout=15000)
+        rejected = page.evaluate(
+            """() => {
+                const el = document.getElementById('job-form-error');
+                return { text: (el.textContent || '').trim(), role: el.getAttribute('role'),
+                         onJobsPage: location.pathname === '/jobs' };
+            }"""
+        )
+        step("rejected_submission", json.dumps(rejected))
+        if rejected["role"] != "alert" or not rejected["text"]:
+            issue("error-region:rejected", f"Inline error missing or unannounced: {rejected}")
+        if not rejected["onJobsPage"]:
+            issue("error-region:rejected", "Failure did not re-render the jobs page")
+        if "Blocked:" in rejected["text"]:
+            issue("error-wording:rejected", "DNS failure still framed as Blocked")
+
         page.fill('input[name="url"]', "http://127.0.0.1:8000/health")
         page.click('#form-immediate button[type="submit"]')
         page.wait_for_load_state("networkidle")
@@ -197,6 +229,26 @@ def main() -> None:
             page.wait_for_timeout(500)
         step("job_status", str(status))
         job_detail = f"/jobs/{job_id}"
+
+        # Seed a failed job so failure states are covered, not just happy paths
+        page.goto(BASE_URL + "/jobs", wait_until="domcontentloaded")
+        page.fill('input[name="url"]', "http://127.0.0.1:22/")
+        page.click('#form-immediate button[type="submit"]')
+        page.wait_for_load_state("networkidle")
+        failed_id = page.url.rstrip("/").split("/")[-1]
+        failed_status = None
+        for _ in range(40):
+            failed_status = page.evaluate(
+                "async (id) => (await (await fetch('/api/v1/jobs/' + id)).json()).status",
+                failed_id,
+            )
+            if failed_status in ("completed", "blocked", "failed"):
+                break
+            page.wait_for_timeout(500)
+        step("failed_job_status", str(failed_status))
+        if failed_status != "failed":
+            issue("seed:failed-job", f"Expected a failed job, got {failed_status}")
+        failed_detail = f"/jobs/{failed_id}"
 
         # --- Initial theme must follow the system preference ---
         page.goto(BASE_URL + "/jobs", wait_until="domcontentloaded")
@@ -235,7 +287,18 @@ def main() -> None:
         if focus["rect"][2] <= 0 or focus["rect"][3] <= 0:
             issue("keyboard:skip-link-hidden", f"Focused skip link has no size: {focus}")
 
-        for path in PAGES + [job_detail]:
+        # Failure-state pages: missing job (404) and a failed job's explanation
+        check_page(page, "/jobs/job_does_not_exist", "desktop", expected_status=404)
+        check_page(page, failed_detail, "desktop")
+        page.goto(BASE_URL + failed_detail, wait_until="domcontentloaded")
+        next_steps = page.evaluate(
+            "() => (document.getElementById('next-steps') || {}).textContent || ''"
+        ).strip()
+        step("failed_next_steps", next_steps[:200])
+        if not next_steps:
+            issue("failure-explanation", "Failed job shows no next-steps text")
+
+        for path in PAGES + [job_detail, failed_detail]:
             check_page(page, path, "desktop")
 
         # --- Theme toggle round trip: light -> dark -> light ---
@@ -273,7 +336,7 @@ def main() -> None:
         if start_theme not in (label or ""):
             issue("theme:toggle-label", f"aria-label {label!r} does not mention {start_theme}")
 
-        for path in PAGES + [job_detail]:
+        for path in PAGES + [job_detail, failed_detail]:
             check_page(page, path, "desktop")
 
         # --- Mobile viewports, both themes ---
@@ -281,7 +344,7 @@ def main() -> None:
         for theme_name in ("light", "dark"):
             page.goto(BASE_URL + "/jobs", wait_until="domcontentloaded")
             set_theme(page, theme_name)
-            for path in PAGES + [job_detail]:
+            for path in PAGES + [job_detail, failed_detail]:
                 check_page(page, path, "mobile")
 
         # Keyboard reachability of the theme toggle

@@ -2,6 +2,9 @@
 {% block title %}Job {{ job.id }} — SiftLab{% endblock %}
 {% block content %}
 {% set pruned_note = "No saved results are available for this run. They may have been removed after the " ~ retention_days ~ "-day retention window, or this run produced no output. Use Re-run to capture them again." %}
+{% macro show_error(raw, plain) -%}
+  {{ plain }}{% if plain and plain != raw %} <span class="font-mono text-slate-500">({{ raw }})</span>{% endif %}
+{%- endmacro %}
 <nav aria-label="Breadcrumb" class="text-xs text-slate-400 mb-3 flex items-center gap-1.5">
   <a href="/jobs" class="text-accent hover:underline">Jobs</a>
   <span aria-hidden="true">/</span>
@@ -26,7 +29,7 @@
       </div>
       <div class="font-mono text-sm text-white break-all">{{ job.url }}</div>
       {% if job.error_summary %}
-        <div class="text-xs text-amber-300 mt-1">{{ job.error_summary }}</div>
+        <div class="text-xs text-amber-300 mt-1">{{ show_error(error_summary, error_plain) }}</div>
       {% endif %}
     </div>
     <div class="flex flex-wrap items-center gap-2">
@@ -50,14 +53,14 @@
     <p>Waiting for a worker to fetch this page. This view refreshes every 2 seconds while the job runs; results appear below once the fetch finishes.</p>
     {% elif job.status == 'blocked' %}
     <p>
-      The site refused this fetch{% if job.error_summary %}: {{ job.error_summary }}{% endif %}.
+      The site refused this fetch{% if error_summary %}: {{ show_error(error_summary, error_plain) }}{% endif %}.
       SiftLab does not bypass anti-bot challenges or CAPTCHAs.
       Next: use Re-run with a different fetch mode (HTTP or dynamic), or read the
       escalation trace below for the reason each attempt failed.
     </p>
     {% elif job.status == 'failed' %}
     <p>
-      The job did not finish{% if job.error_summary %}: {{ job.error_summary }}{% endif %}.
+      The job did not finish{% if error_summary %}: {{ show_error(error_summary, error_plain) }}{% endif %}.
       Next: check the URL for typos, then use Re-run. The escalation trace below shows every attempt.
     </p>
     {% elif job.status == 'cancelled' %}

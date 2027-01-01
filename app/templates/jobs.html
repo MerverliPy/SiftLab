@@ -251,6 +251,12 @@
 {% endif %}
 
 <script>
+  // A rejected submission renders this page at POST /ui/jobs; move the URL to
+  // /jobs so refreshing re-GETs the page instead of offering to re-submit the form.
+  if (location.pathname === '/ui/jobs') {
+    history.replaceState(null, '', '/jobs');
+  }
+
   function selectPath(path) {
     document.querySelectorAll('.entry-path').forEach(card => {
       const isActive = card.dataset.path === path;

@@ -61,7 +61,6 @@ jobs:
           push: true
           tags: |
             ghcr.io/merverlipy/siftlab-app:${{ steps.meta.outputs.version }}
-            ghcr.io/merverlipy/siftlab-app:latest
 
       - name: Build and push siftlab-browser
         uses: docker/build-push-action@v6
@@ -72,7 +71,6 @@ jobs:
           push: true
           tags: |
             ghcr.io/merverlipy/siftlab-browser:${{ steps.meta.outputs.version }}
-            ghcr.io/merverlipy/siftlab-browser:latest
 
       - name: Smoke test published containers
         env:
@@ -333,6 +331,18 @@ jobs:
           print("SSRF default-deny blocked private fixture target")
           PY
           python3 /tmp/siftlab-blocked.py
+
+      # :latest is promoted only after the smoke test passes, so a failed
+      # release never mutates the tag compose installs by default. The
+      # manifest is copied, not rebuilt, so :latest matches what was tested.
+      - name: Promote :latest after smoke test
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/merverlipy/siftlab-app:latest \
+            ghcr.io/merverlipy/siftlab-app:${{ steps.meta.outputs.version }}
+          docker buildx imagetools create \
+            -t ghcr.io/merverlipy/siftlab-browser:latest \
+            ghcr.io/merverlipy/siftlab-browser:${{ steps.meta.outputs.version }}
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

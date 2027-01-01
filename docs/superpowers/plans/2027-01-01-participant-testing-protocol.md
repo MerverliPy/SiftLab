@@ -21,7 +21,9 @@
   | --- | --- | --- |
   | Completed job with results | `https://example.com` (internet) or `http://127.0.0.1:8000/health` (test env) | `completed`, preview and downloads available |
   | Failed job | `http://127.0.0.1:22/` | `failed`, "Server disconnected without sending a response." |
-  | Rejected submission (no job created) | `http://192.168.1.1/` with `SIFTLAB_ALLOW_PRIVATE_NETWORKS=false` | inline `role="alert"` error, form keeps its values |
+  | Rejected submission (no job created) | `http://does-not-exist.invalid/` | inline `role="alert"` error, job count unchanged — also exercises unresolved issue 9 (`Blocked: DNS resolution failed…`) |
+
+  The rejected-submission seed works in any configuration. On a deployment with `SIFTLAB_ALLOW_PRIVATE_NETWORKS=false`, `http://192.168.1.1/` produces the same inline-error path instead.
 
 - A `blocked` job only appears when the runner denies a target after creation; if the instance already has one, use it for T4, otherwise the failed job serves the same purpose.
 - Do **not** create API keys during a session (the raw key is displayed once). Use example.com and local targets only — no real credentials, internal hostnames, or personal URLs in any screenshot.
@@ -50,10 +52,10 @@
 
 ## Recording template
 
-Copy per participant:
+Copy per session (participant or solo run):
 
 ```
-Participant: <role, prior exposure, device, browser>   Date:
+Participant: <role, prior exposure, device, browser — or "solo self-test">   Date:
 | Task | Unassisted? | Time | Friction / verbatim quote | Severity | Follow-up |
 |------|-------------|------|---------------------------|----------|-----------|
 | T1   |             |      |                           |          |           |
@@ -65,6 +67,60 @@ T10 answers:
 4.
 5.
 ```
+
+## Solo self-test mode
+
+Use this when you are running the sessions yourself. It follows the same tasks and rules, with four additions:
+
+1. **Discipline.** Use a separate browser profile with no stored SiftLab session or `localStorage` (so the theme default really is your system preference), keep the repository closed during the run, think aloud, and time every task. You are both facilitator and participant: read the task, then act as a first-time user would.
+2. **Record the knowledge you supply yourself.** For each task, note anything you understood only because you already know the product — "I knew to click Lab because I built it" is exactly where a newcomer stalls. Those notes are the useful output of a solo run.
+3. **T10 changes shape.** There is no one to interview, so answer the five automation questions yourself as a *hypothesis* and mark them unvalidated; they still feed the memo until real participants answer.
+4. **Label it honestly.** A solo run by a familiar user is a *self-review*: it reliably finds breakage, dead ends, and wording problems, but it is not participant evidence. Keep the plan's participant-testing items unchecked and annotate them with what the self-test found; report the familiarity caveat alongside any number.
+
+**Run order:** fresh instance → capture the empty states on `/jobs`, `/lab`, `/profiles`, `/changes` → run the [seed snippet](#appendix-verified-seed-snippet) → tasks T1–T10 (T9 in a 375px window or on a phone) → fill the recording template → append findings to the plan.
+
+## Appendix: verified seed snippet
+
+Run from the repository root against a freshly started instance (verified 2027-01-01; wipes test data, starts services, seeds two jobs, and confirms a rejected submission creates none):
+
+```bash
+pkill -9 -f "app[.]main:create" 2>/dev/null; pkill -9 -f "browser_worker[.]server" 2>/dev/null
+rm -rf /tmp/siftlab-test-data
+/tmp/siftlab-test-start.sh
+```
+
+```bash
+.venv/bin/python - <<'PY'
+import re, time, httpx
+
+BASE, PW = "http://127.0.0.1:8000", "SiftLab-Test-2026!"
+c = httpx.Client(base_url=BASE, timeout=30.0, follow_redirects=False)
+c.post("/login", data={"password": PW}, headers={"Origin": BASE})
+print("fresh job count:", len(c.get("/api/v1/jobs", params={"limit": 10}).json()))
+
+for url in ("https://example.com", "http://127.0.0.1:22/"):   # completed, failed
+    r = c.post("/ui/jobs", data={"url": url, "mode": "http", "profile_id": "",
+                                 "wait_for_selector": ""}, headers={"Origin": BASE})
+    print("seeded:", r.status_code, r.headers.get("location", ""))
+
+r = c.post("/ui/jobs", data={"url": "http://does-not-exist.invalid/", "mode": "http",
+                             "profile_id": "", "wait_for_selector": ""}, headers={"Origin": BASE})
+m = re.search(r'id="job-form-error"[^>]*>(.*?)</div>', r.text, re.S)
+print("rejected:", r.status_code, "|", m.group(1).strip() if m else "NO INLINE ERROR")
+
+for _ in range(60):
+    jobs = c.get("/api/v1/jobs", params={"limit": 10}).json()
+    if len(jobs) >= 2 and all(j["status"] in ("completed", "failed", "blocked", "cancelled")
+                              for j in jobs):
+        break
+    time.sleep(2)
+for j in jobs:
+    print(f"  {j['status']:10} {j['url']:35} {j.get('error_summary') or ''}")
+print("job count after rejection (must still be 2):", len(jobs))
+PY
+```
+
+Expected tail of output: one `completed` (example.com), one `failed` (`http://127.0.0.1:22/`), `rejected: 400` with the inline error, and a final count of `2` (a fresh instance; if you skipped the wipe, the count reflects your existing jobs).
 
 ## After the session
 

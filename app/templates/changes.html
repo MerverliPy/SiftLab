@@ -13,6 +13,16 @@
   <div id="watch-error" role="alert"
        class="hidden mb-3 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
 
+  <div id="watch-scope" class="mb-4 rounded-md border border-line bg-canvas px-3 py-2 text-xs text-slate-300">
+    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-1">What watch diffs compare</h2>
+    <p>
+      Each watch pins a baseline <span class="font-mono">snapshot</span> job, then compares only the
+      first extracted row (<span class="font-mono">row_index=0</span>) of later checks.
+      Layout changes, rows after the first, and fields your profile does not extract are
+      <strong>not compared</strong>. Diffs land in the Change Inbox below.
+    </p>
+  </div>
+
   <div class="grid md:grid-cols-5 gap-2 mb-4">
     <input id="watch-name" aria-label="Watch name" placeholder="Watch name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
     <input id="watch-url" type="url" aria-label="Watch URL" placeholder="https://example.com/product" class="md:col-span-2 px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
@@ -28,12 +38,27 @@
 
   <div class="space-y-2">
     {% for w in watches %}
-    <div class="bg-canvas border border-line rounded-md p-3 flex flex-wrap items-center justify-between gap-3">
+    <div id="watch-{{ w.id }}" class="bg-canvas border border-line rounded-md p-3 flex flex-wrap items-center justify-between gap-3">
       <div class="min-w-0">
         <div class="text-sm font-medium text-white">{{ w.name }}</div>
         <div class="text-xs font-mono text-accent truncate">{{ w.url }}</div>
         <div class="text-xs text-slate-400 font-mono">
-          baseline: {{ w.baseline_job_id or "—" }} · last: {{ w.last_job_id or "—" }}
+          baseline:
+          {% if w.baseline_job_id %}
+            {% if w.baseline_job_id|string in existing_job_ids %}
+            <a href="/jobs/{{ w.baseline_job_id }}" class="text-accent hover:underline">{{ w.baseline_job_id }}</a>
+            {% else %}
+            {{ w.baseline_job_id }} (pruned)
+            {% endif %}
+          {% else %}—{% endif %}
+          · last:
+          {% if w.last_job_id %}
+            {% if w.last_job_id|string in existing_job_ids %}
+            <a href="/jobs/{{ w.last_job_id }}" class="text-accent hover:underline">{{ w.last_job_id }}</a>
+            {% else %}
+            {{ w.last_job_id }} (pruned)
+            {% endif %}
+          {% else %}—{% endif %}
         </div>
       </div>
       <div class="flex gap-2">

@@ -290,3 +290,46 @@ def test_completed_job_with_pruned_artifacts_explains_retention(tmp_path: Path):
     assert "retention" in section.lower(), "Explain why results are missing"
     assert "Re-run" in section, "Offer a way to get results again"
     assert "No Markdown captured yet." not in resp.text
+
+
+# ============================================================
+# Watch diff scope and pruned job references
+# ============================================================
+
+
+def test_changes_page_states_what_watch_diffs_compare(tmp_path: Path):
+    """The changes page must state the row_index=0 diff scope up front."""
+    resp = _client(tmp_path).get("/changes")
+    section = _section(resp.text, "watch-scope", length=800)
+
+    assert "row_index=0" in section, "State the compared row explicitly"
+    assert "not compared" in section.lower(), "State what is left out of diffs"
+    assert "snapshot" in section.lower(), "Explain that a baseline snapshot is pinned"
+
+
+def test_watch_rows_mark_pruned_job_references(tmp_path: Path):
+    """Baseline/last job ids that no longer exist must be marked, not linked."""
+    client = _client(tmp_path)
+    store = SqliteJobStore(_make_settings(tmp_path).db_path)
+    job = store.create_job("https://example.com/product", mode="auto")
+    watch = store.create_watch(
+        name="Price watch",
+        url="https://example.com/product",
+        baseline_job_id=str(job["id"]),
+    )
+    store.update_watch_jobs(watch["id"], last_job_id="999999")
+
+    resp = client.get("/changes")
+    section = _section(resp.text, f'watch-{watch["id"]}', length=900)
+
+    assert f'href="/jobs/{job["id"]}"' in section, "Existing job reference must link"
+    assert "999999 (pruned)" in section, "Missing job reference must say pruned"
+    assert '<a href="/jobs/999999"' not in resp.text, "Pruned reference must not be a link"
+
+
+def test_lab_preserves_snapshot_first_behavior(tmp_path: Path):
+    """Selector Lab must keep advertising that it tests against a saved snapshot."""
+    resp = _client(tmp_path).get("/lab")
+    text = resp.text.lower()
+    assert "snapshot-first" in text
+    assert "without re-fetching" in text, "Lab must not imply it re-fetches pages"

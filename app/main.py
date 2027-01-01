@@ -45,6 +45,7 @@ from app.parser import (
 )
 from app.runner import JobRunner
 from app.ssrf_proxy import SSRFBlockedError, SSRFEgressProxy, async_validate_and_pin_host
+from app.starter_patterns import STARTER_PATTERNS
 from app.store import SqliteJobStore, compute_extraction_diff, match_profile_by_url
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -1147,6 +1148,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "jobs": jobs,
                 "selected_job": selected_job,
                 "profiles": profiles,
+                "starter_patterns": list(STARTER_PATTERNS),
             },
         )
 
@@ -1160,6 +1162,20 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             asyncio.to_thread(store.list_watch_changes, limit=50),
             asyncio.to_thread(store.list_profiles),
         )
+        referenced = {
+            str(w[key])
+            for w in watches
+            for key in ("baseline_job_id", "last_job_id")
+            if w.get(key)
+        }
+        existing_job_ids: set[str] = set()
+        if referenced:
+            rows = await asyncio.gather(
+                *(asyncio.to_thread(store.get_job, jid) for jid in referenced)
+            )
+            existing_job_ids = {
+                jid for jid, row in zip(referenced, rows) if row is not None
+            }
         return templates.TemplateResponse(
             request,
             "changes.html",
@@ -1170,6 +1186,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "watches": watches,
                 "changes": changes,
                 "profiles": profiles,
+                "existing_job_ids": existing_job_ids,
             },
         )
 

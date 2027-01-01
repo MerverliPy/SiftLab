@@ -59,6 +59,7 @@ LOGIN_RATE_LIMIT_WINDOW_S = 300.0
 LOGIN_RATE_LIMIT_MAX_BUCKETS = 1024
 CROSS_ORIGIN_ERROR = "Cross-origin request blocked"
 PROFILE_NOT_FOUND_ERROR = "Profile not found"
+PER_KEY_QUEUE_LIMIT_ERROR = "Per-key queued job limit exceeded"
 API_KEY_TOUCH_INTERVAL_S = 60.0
 LAB_JOB_PICKER_LIMIT = 100
 MAX_BATCH_URLS = 25
@@ -441,6 +442,18 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             raise HTTPException(status_code=404, detail=PROFILE_NOT_FOUND_ERROR)
         return requested_profile_id, profile
 
+    async def _enforce_key_queue_cap(key_id: str | None) -> None:
+        """Best-effort per-key queued-job cap shared by job and watch-check routes.
+
+        A quota, not a concurrency-guaranteed flood shield: the count-then-insert
+        window matches the batch endpoint's existing semantics.
+        """
+        if key_id is None:
+            return
+        active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
+        if active >= cfg.max_queued_jobs_per_key:
+            raise HTTPException(status_code=429, detail=PER_KEY_QUEUE_LIMIT_ERROR)
+
     # --- REST API v1 ---
     @app.post("/api/v1/jobs", status_code=201)
     async def api_create_job(
@@ -476,13 +489,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                     content={**cached, "cache_hit": True},
                     headers={"X-SiftLab-Cache": "hit"},
                 )
-        if key_id is not None:
-            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
-            if active >= cfg.max_queued_jobs_per_key:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Per-key queued job limit exceeded",
-                )
+        await _enforce_key_queue_cap(key_id)
         return await asyncio.to_thread(
             store.create_job,
             url=body.url,
@@ -552,7 +559,7 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             if active + len(to_create) > cfg.max_queued_jobs_per_key:
                 raise HTTPException(
                     status_code=429,
-                    detail="Per-key queued job limit exceeded",
+                    detail=PER_KEY_QUEUE_LIMIT_ERROR,
                 )
         if to_create:
             inserted = await asyncio.to_thread(
@@ -870,15 +877,9 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         except SSRFBlockedError as exc:
             raise HTTPException(status_code=400, detail=f"SSRF blocked: {exc}") from exc
         key_id = auth["id"] if auth["role"] == "api_key" else None
-        if key_id is not None:
-            # Same best-effort per-key cap as POST /api/v1/jobs: watch checks
-            # must not offer an uncapped route into the queue.
-            active = await asyncio.to_thread(store.count_active_jobs_for_key, key_id)
-            if active >= cfg.max_queued_jobs_per_key:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Per-key queued job limit exceeded",
-                )
+        # Same best-effort per-key cap as POST /api/v1/jobs: watch checks must
+        # not offer an uncapped route into the queue.
+        await _enforce_key_queue_cap(key_id)
         job = await asyncio.to_thread(
             store.create_job,
             url=watch["url"],

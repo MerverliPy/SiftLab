@@ -113,6 +113,20 @@ CONTRAST_SELECTORS = [
 ]
 
 
+def wait_for_terminal(page, job_id: str, attempts: int = 40) -> str | None:
+    """Poll a job until it reaches a terminal status (best effort)."""
+    status = None
+    for _ in range(attempts):
+        status = page.evaluate(
+            "async (id) => (await (await fetch('/api/v1/jobs/' + id)).json()).status",
+            job_id,
+        )
+        if status in ("completed", "blocked", "failed", "cancelled"):
+            return status
+        page.wait_for_timeout(500)
+    return status
+
+
 def check_page(page, path: str, label: str, expected_status: int = 200) -> None:
     response = page.goto(BASE_URL + path, wait_until="domcontentloaded")
     page.wait_for_timeout(400)
@@ -169,12 +183,22 @@ def main() -> None:
         context = browser.new_context(viewport={"width": 1280, "height": 900})
         page = context.new_page()
         console_errors: list[str] = []
-        page.on(
-            "console",
-            lambda m: console_errors.append(m.text)
-            if m.type == "error" and "Failed to load resource" not in (m.text or "")
-            else None,
-        )
+        # Resource-load errors from the deliberately failing probes are expected
+        # noise; they are ignored by URL so a real missing-asset regression
+        # anywhere else still counts as an issue.
+        expected_error_paths = ("/ui/jobs", "/jobs/job_does_not_exist")
+
+        def _on_console(msg) -> None:
+            if msg.type != "error":
+                return
+            text = msg.text or ""
+            if "Failed to load resource" in text:
+                url = (msg.location or {}).get("url") or ""
+                if any(path in url for path in expected_error_paths):
+                    return
+            console_errors.append(text)
+
+        page.on("console", _on_console)
         page.on("pageerror", lambda e: console_errors.append(str(e)))
 
         # Login page (pre-auth) - failure-state coverage
@@ -218,15 +242,7 @@ def main() -> None:
 
         # Wait for the job to finish (best effort)
         job_id = job_url.rstrip("/").split("/")[-1]
-        status = None
-        for _ in range(40):
-            status = page.evaluate(
-                "async (id) => (await (await fetch('/api/v1/jobs/' + id)).json()).status",
-                job_id,
-            )
-            if status in ("completed", "blocked", "failed"):
-                break
-            page.wait_for_timeout(500)
+        status = wait_for_terminal(page, job_id)
         step("job_status", str(status))
         job_detail = f"/jobs/{job_id}"
 
@@ -236,15 +252,7 @@ def main() -> None:
         page.click('#form-immediate button[type="submit"]')
         page.wait_for_load_state("networkidle")
         failed_id = page.url.rstrip("/").split("/")[-1]
-        failed_status = None
-        for _ in range(40):
-            failed_status = page.evaluate(
-                "async (id) => (await (await fetch('/api/v1/jobs/' + id)).json()).status",
-                failed_id,
-            )
-            if failed_status in ("completed", "blocked", "failed"):
-                break
-            page.wait_for_timeout(500)
+        failed_status = wait_for_terminal(page, failed_id)
         step("failed_job_status", str(failed_status))
         if failed_status != "failed":
             issue("seed:failed-job", f"Expected a failed job, got {failed_status}")
@@ -288,8 +296,8 @@ def main() -> None:
             issue("keyboard:skip-link-hidden", f"Focused skip link has no size: {focus}")
 
         # Failure-state pages: missing job (404) and a failed job's explanation
-        check_page(page, "/jobs/job_does_not_exist", "desktop", expected_status=404)
-        check_page(page, failed_detail, "desktop")
+        # (the failed job's detail page is swept with the other pages below).
+        check_page(page, "/jobs/job_does_not_exist", "missing-job", expected_status=404)
         page.goto(BASE_URL + failed_detail, wait_until="domcontentloaded")
         next_steps = page.evaluate(
             "() => (document.getElementById('next-steps') || {}).textContent || ''"

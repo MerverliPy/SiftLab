@@ -419,6 +419,34 @@ def test_rejected_submission_moves_the_url_off_the_post_endpoint(tmp_path: Path)
     assert "history.replaceState" in resp.text
 
 
+def test_long_error_tokens_wrap_instead_of_widening_the_page(tmp_path: Path):
+    """Paths and codes in error text must wrap at phone widths, not overflow."""
+    client = _client(tmp_path)
+    store = SqliteJobStore(_make_settings(tmp_path).db_path)
+    job = store.create_job("https://example.com/product", mode="auto")
+    store.finish_job(
+        job["id"],
+        "failed",
+        error_summary="BrowserType.launch: Executable doesn't exist at "
+        "/home/calvin/.cache/ms-playwright/chromium_headless_shell-1260/"
+        "chrome-headless-shell-linux64/chrome-headless-shell",
+    )
+
+    resp = client.get(f"/jobs/{job['id']}")
+    assert 'id="next-steps"' in resp.text
+    next_steps_tag = re.search(r'<div[^>]*id="next-steps"[^>]*>', resp.text)
+    assert next_steps_tag and "wrap-anywhere" in next_steps_tag.group(), (
+        "next-steps must opt into wrapping long tokens"
+    )
+    status_line = re.search(r'<div[^>]*mt-1[^>]*>', resp.text)
+    assert status_line and "wrap-anywhere" in status_line.group(), (
+        "The status-panel error line must opt into wrapping long tokens"
+    )
+    assert ".wrap-anywhere" in _client(tmp_path).get("/static/siftlab.css").text, (
+        "The wrap-anywhere utility must exist in the stylesheet"
+    )
+
+
 def test_css_lets_form_controls_shrink_and_stacks_lab_rows_on_mobile(tmp_path: Path):
     """Intrinsic input widths must not push the page wider than the viewport."""
     css = _client(tmp_path).get("/static/siftlab.css").text

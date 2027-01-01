@@ -400,6 +400,7 @@ textarea:focus-visible,
 .focus\:font-semibold:focus { font-weight: 600; }
 
 /* Inline error region shared by every UI page (paired with role="alert") */
+.wrap-anywhere { overflow-wrap: anywhere; }
 .alert-error {
   border-width: 1px;
   border-color: rgba(190, 18, 60, 0.6);

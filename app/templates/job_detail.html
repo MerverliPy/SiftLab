@@ -29,7 +29,7 @@
       </div>
       <div class="font-mono text-sm text-white break-all">{{ job.url }}</div>
       {% if job.error_summary %}
-        <div class="text-xs text-amber-300 mt-1">{{ show_error(error_summary, error_plain) }}</div>
+        <div class="text-xs text-amber-300 mt-1 wrap-anywhere">{{ show_error(error_summary, error_plain) }}</div>
       {% endif %}
     </div>
     <div class="flex flex-wrap items-center gap-2">
@@ -47,7 +47,7 @@
     </div>
   </div>
 
-  <div id="next-steps" class="mt-4 rounded-md border border-line bg-canvas px-3 py-2.5 text-xs text-slate-300">
+  <div id="next-steps" class="mt-4 rounded-md border border-line bg-canvas px-3 py-2.5 text-xs text-slate-300 wrap-anywhere">
     <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-1">What to do next</h2>
     {% if job.status in ['queued', 'running'] %}
     <p>Waiting for a worker to fetch this page. This view refreshes every 2 seconds while the job runs; results appear below once the fetch finishes.</p>

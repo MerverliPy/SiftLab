@@ -187,6 +187,16 @@ def test_per_key_queue_cap_429_and_admin_exempt(tmp_path: Path):
     assert client.post("/api/v1/jobs", json=payload).status_code == 201
 
 
+def test_queue_limit_error_message_is_shared_not_duplicated():
+    """AGENTS.md shared-constants rule: one literal for the 429 detail."""
+    source = (Path(__file__).resolve().parent.parent / "app" / "main.py").read_text(
+        encoding="utf-8"
+    )
+    assert source.count("Per-key queued job limit exceeded") == 1, (
+        "The queue-limit message must live in one shared constant"
+    )
+
+
 def test_watch_check_respects_per_key_queue_cap(tmp_path: Path):
     """Watch checks must honor the same per-key cap as ordinary job creation."""
     cfg = replace(

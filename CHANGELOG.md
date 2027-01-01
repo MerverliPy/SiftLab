@@ -27,6 +27,13 @@ All notable changes to **SiftLab** will be documented in this file and published
 - Selector Lab row controls and the raw JSON textarea carry accessible names; lab output wraps and selector rows stack at phone widths.
 - Job detail polling no longer throws a redeclaration error when HTMX re-renders the page.
 
+### Known limitations and deferrals
+- **Evidence:** first-use paths were validated by automated checks and an owner self-review only. Participant testing has not run; those plan items remain unchecked.
+- **Devices:** iPhone Safari was not tested. Phone layouts are verified at 375px in Chromium only.
+- **Deferred (owner decision 2027-01-01):** the visual picker and in-app scheduling/notifications. Recurring checks are driven externally — see `docs/automation-recipe.md`.
+- **Quota semantics:** the per-key queued-job cap is best-effort, not a concurrency-guaranteed flood shield.
+- **Not claimed:** WCAG certification. Contrast was sampled programmatically over representative pairs in both themes.
+
 ## [0.5.3] - 2026-12-31
 
 ### Fixed

@@ -113,6 +113,20 @@ CONTRAST_SELECTORS = [
 ]
 
 
+def settle(page, timeout_ms: int = 10000) -> None:
+    """Wait for network idle, but never hang.
+
+    ``networkidle`` is unreachable while htmx polling is active or when the
+    server is down, and it has no default timeout - a dead server once left a
+    check run hanging indefinitely. Later waits (selectors, poll loops) catch
+    real failures, so proceeding is safe.
+    """
+    try:
+        page.wait_for_load_state("networkidle", timeout=timeout_ms)
+    except Exception:  # noqa: BLE001 - timeout or page closed; continue
+        page.wait_for_timeout(200)
+
+
 def wait_for_terminal(page, job_id: str, attempts: int = 40) -> str | None:
     """Poll a job until it reaches a terminal status (best effort)."""
     status = None
@@ -208,7 +222,7 @@ def main() -> None:
         page.goto(BASE_URL + "/", wait_until="domcontentloaded")
         page.fill('input[name="password"]', ADMIN_PASSWORD)
         page.click('button[type="submit"]')
-        page.wait_for_load_state("networkidle")
+        settle(page)
         step("login", page.url)
 
         # Create a job so job detail and Lab have data
@@ -236,7 +250,7 @@ def main() -> None:
 
         page.fill('input[name="url"]', "http://127.0.0.1:8000/health")
         page.click('#form-immediate button[type="submit"]')
-        page.wait_for_load_state("networkidle")
+        settle(page)
         job_url = page.url
         step("create_job", job_url)
 
@@ -250,7 +264,7 @@ def main() -> None:
         page.goto(BASE_URL + "/jobs", wait_until="domcontentloaded")
         page.fill('input[name="url"]', "http://127.0.0.1:22/")
         page.click('#form-immediate button[type="submit"]')
-        page.wait_for_load_state("networkidle")
+        settle(page)
         failed_id = page.url.rstrip("/").split("/")[-1]
         failed_status = wait_for_terminal(page, failed_id)
         step("failed_job_status", str(failed_status))

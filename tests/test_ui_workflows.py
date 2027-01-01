@@ -40,6 +40,14 @@ def _client(tmp_path: Path) -> TestClient:
     return client
 
 
+def _client_with_lab_job(tmp_path: Path) -> tuple[TestClient, str]:
+    """Client plus a captured job so Selector Lab has a snapshot to show."""
+    client = _client(tmp_path)
+    store = SqliteJobStore(_make_settings(tmp_path).db_path)
+    job = store.create_job("https://example.com/article", mode="auto")
+    return client, str(job["id"])
+
+
 # ============================================================
 # Coherent navigation and headings
 # ============================================================
@@ -333,3 +341,84 @@ def test_lab_preserves_snapshot_first_behavior(tmp_path: Path):
     text = resp.text.lower()
     assert "snapshot-first" in text
     assert "without re-fetching" in text, "Lab must not imply it re-fetches pages"
+
+
+# ============================================================
+# Responsive header, Lab control labels, and poll-safe scripts
+# ============================================================
+
+
+def test_header_groups_can_wrap_on_narrow_screens(tmp_path: Path):
+    """The brand/nav and status groups must wrap instead of overflowing at 375px."""
+    resp = _client(tmp_path).get("/jobs")
+
+    assert '<div class="flex items-center gap-6 flex-wrap">' in resp.text, (
+        "Brand and nav group must be allowed to wrap"
+    )
+    nav_match = re.search(r"<nav[^>]*>", resp.text)
+    assert nav_match and "flex-wrap" in nav_match.group(), (
+        "Main navigation links must wrap on narrow screens"
+    )
+    assert '<div class="flex items-center gap-3 text-xs flex-wrap">' in resp.text, (
+        "Status group must wrap on narrow screens"
+    )
+
+
+def test_lab_selector_row_controls_are_labeled(tmp_path: Path):
+    """Dynamically generated Lab row controls need accessible names."""
+    client, _job_id = _client_with_lab_job(tmp_path)
+    resp = client.get("/lab")
+    text = resp.text
+
+    for label in (
+        'aria-label="Field name"',
+        'aria-label="Field selector"',
+        'aria-label="Field type"',
+        'aria-label="Field attribute"',
+    ):
+        assert label in text, f"Lab row controls missing {label}"
+    assert 'aria-label="Raw selectors JSON"' in text, "Raw JSON textarea needs a label"
+
+
+def test_job_detail_polling_script_has_no_redeclarable_bindings(tmp_path: Path):
+    """htmx re-executes the detail script on every poll; `let` would throw."""
+    client = _client(tmp_path)
+    store = SqliteJobStore(_make_settings(tmp_path).db_path)
+    job = store.create_job("https://example.com/article", mode="auto")
+
+    resp = client.get(f"/jobs/{job['id']}")
+    assert "var activeArtifactTab" in resp.text
+    assert "let activeArtifactTab" not in resp.text, (
+        "Top-level `let` breaks when htmx re-runs the script"
+    )
+
+
+def test_css_lets_form_controls_shrink_and_stacks_lab_rows_on_mobile(tmp_path: Path):
+    """Intrinsic input widths must not push the page wider than the viewport."""
+    css = _client(tmp_path).get("/static/siftlab.css").text
+
+    assert re.search(
+        r"input,\s*select,\s*textarea\s*\{[^}]*min-width: 0", css
+    ), "Form controls need min-width: 0 so grid/flex items can shrink"
+
+    mobile = css[css.find("@media (max-width: 767px)") :]
+    assert ".lab-sel-row" in mobile, "Selector Lab rows must adapt on narrow screens"
+    assert "grid-template-columns: 1fr" in mobile, (
+        "Lab rows should stack into one column on mobile"
+    )
+
+
+def test_lab_output_wraps_and_action_row_flows_on_narrow_screens(tmp_path: Path):
+    """Unwrappable Lab content must not widen the page at 375px."""
+    client, _job_id = _client_with_lab_job(tmp_path)
+    text = client.get("/lab").text
+
+    output_tag = re.search(r"<pre[^>]*id=\"lab-output\"[^>]*>", text)
+    assert output_tag, "Lab output panel missing"
+    assert "whitespace-pre-wrap" in output_tag.group(), (
+        "Lab output must wrap instead of forcing horizontal scroll"
+    )
+
+    assert '<div class="flex flex-wrap gap-2">' in text, (
+        "Lab test/save actions must wrap on narrow screens"
+    )

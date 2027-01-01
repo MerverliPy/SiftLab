@@ -215,7 +215,7 @@
   <pre id="artifact-panel-raw" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ raw_html or (pruned_note if artifacts_pruned else "No raw HTML captured yet.") }}</pre>
 </div>
 <script>
-  let activeArtifactTab = 'markdown';
+  var activeArtifactTab = 'markdown';
   function showArtifactTab(tab) {
     activeArtifactTab = tab;
     ['markdown', 'json', 'csv', 'raw'].forEach(function(name) {

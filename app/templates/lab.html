@@ -59,7 +59,7 @@
       <div id="lab-selector-rows" class="space-y-2"></div>
       <details class="text-xs">
         <summary class="cursor-pointer text-slate-400 hover:text-slate-200 mb-1">Raw Selectors JSON (synced)</summary>
-        <textarea id="lab-selectors" rows="8" oninput="syncRowsFromJson()" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
+        <textarea id="lab-selectors" rows="8" aria-label="Raw selectors JSON" oninput="syncRowsFromJson()" class="w-full p-3 rounded-md bg-canvas border border-line text-xs font-mono text-white">[
   {"name": "title", "selector": "h1", "type": "css", "adaptive": true, "required": true}
 ]</textarea>
       </details>
@@ -70,7 +70,7 @@
           <option value="xpath">xpath</option>
         </select>
       </div>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
         <button onclick="runLabTest()" class="px-4 py-2 rounded-md bg-accent hover:bg-sky-400 text-slate-950 font-semibold text-xs">
           Test on Snapshot
         </button>
@@ -82,7 +82,7 @@
     </div>
     <div>
       <div class="text-xs uppercase tracking-wider text-slate-400 mb-3">Live Extraction Preview</div>
-      <pre id="lab-output" class="p-3 rounded-md bg-canvas border border-line text-xs font-mono text-emerald-300 min-h-[220px] overflow-auto">Click "Test on Snapshot" to extract fields.</pre>
+      <pre id="lab-output" class="p-3 rounded-md bg-canvas border border-line text-xs font-mono text-emerald-300 min-h-[220px] overflow-auto whitespace-pre-wrap">Click "Test on Snapshot" to extract fields.</pre>
       <div id="lab-items" class="mt-3 overflow-auto"></div>
     </div>
   </div>
@@ -123,16 +123,16 @@
       row.className = 'lab-sel-row bg-canvas border border-line rounded-md p-2 space-y-1.5';
       row.innerHTML =
         '<div class="grid grid-cols-12 gap-1.5">' +
-          '<input type="text" data-field="name" placeholder="field" value="' + escapeAttr(s.name || '') + '" oninput="syncJsonFromRows()" class="col-span-4 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
-          '<input type="text" data-field="selector" placeholder="CSS or XPath selector" value="' + escapeAttr(s.selector || '') + '" oninput="syncJsonFromRows()" class="col-span-5 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
-          '<select data-field="type" onchange="syncJsonFromRows()" class="col-span-3 px-2 py-1 rounded bg-panel border border-line text-xs text-white">' +
+          '<input type="text" data-field="name" aria-label="Field name" placeholder="field" value="' + escapeAttr(s.name || '') + '" oninput="syncJsonFromRows()" class="col-span-4 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<input type="text" data-field="selector" aria-label="Field selector" placeholder="CSS or XPath selector" value="' + escapeAttr(s.selector || '') + '" oninput="syncJsonFromRows()" class="col-span-5 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<select data-field="type" aria-label="Field type" onchange="syncJsonFromRows()" class="col-span-3 px-2 py-1 rounded bg-panel border border-line text-xs text-white">' +
             '<option value="css"' + ((s.type || 'css') === 'css' ? ' selected' : '') + '>css</option>' +
             '<option value="xpath"' + (s.type === 'xpath' ? ' selected' : '') + '>xpath</option>' +
             '<option value="text"' + (s.type === 'text' ? ' selected' : '') + '>text</option>' +
           '</select>' +
         '</div>' +
         '<div class="flex flex-wrap items-center gap-3 text-xs text-slate-300">' +
-          '<input type="text" data-field="attr" placeholder="attr (e.g. href)" value="' + escapeAttr(s.attr || '') + '" oninput="syncJsonFromRows()" class="w-32 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
+          '<input type="text" data-field="attr" aria-label="Field attribute" placeholder="attr (e.g. href)" value="' + escapeAttr(s.attr || '') + '" oninput="syncJsonFromRows()" class="w-32 px-2 py-1 rounded bg-panel border border-line text-xs font-mono text-white" />' +
           '<label class="inline-flex items-center gap-1"><input type="checkbox" data-field="adaptive"' + (s.adaptive !== false ? ' checked' : '') + ' onchange="syncJsonFromRows()" /> adaptive</label>' +
           '<label class="inline-flex items-center gap-1"><input type="checkbox" data-field="required"' + (s.required ? ' checked' : '') + ' onchange="syncJsonFromRows()" /> required</label>' +
           '<button type="button" onclick="this.closest(\'.lab-sel-row\').remove(); syncJsonFromRows();" class="ml-auto text-rose-400 hover:text-rose-300">Remove</button>' +

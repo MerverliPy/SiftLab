@@ -67,8 +67,8 @@ Proceed with 3–4 only if participant discovery (questions 1–5) confirms a ne
 
 ## Decision (release owner)
 
-- [ ] Include external scheduling recipe + watch-check quota hardening in this release (recommended).
-- [ ] Include in-app scheduling and/or notifications in this release — specify which, then write the Phase 3 design before implementation.
-- [ ] Defer all automation to subsequent work; record owner and decision point.
+Recorded 2027-01-01 in the [release decisions](2026-12-31-web-ui-approachability.md#release-decisions-2027-01-01):
 
-Record the outcome here and update the implementation plan scope before any Phase 3 work begins.
+- [x] Include external scheduling recipe + watch-check quota hardening in this release (recommended). **Approved and delivered:** recipe as [`docs/automation-recipe.md`](../../automation-recipe.md); quota reuses the per-key active-job cap with `429` on watch checks, documented as best-effort rather than a flood shield.
+- [ ] Include in-app scheduling and/or notifications in this release — specify which, then write the Phase 3 design before implementation. **Not approved: deferred** to subsequent work; owner = release owner; revisit trigger = participant testing surfaces a validated automation need.
+- [ ] Defer all automation to subsequent work; record owner and decision point. **Not chosen as stated** — the two small items above were included while in-app capabilities were deferred.

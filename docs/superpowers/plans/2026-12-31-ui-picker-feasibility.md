@@ -46,3 +46,7 @@ Provide a labelled, keyboard-operable searchable tree/list of selectable element
 Engineering estimates are exploratory, one experienced engineer, not commitments: **2–4 days** for a disposable inert-tree prototype and parser correspondence tests; **2–4 weeks** for a production single-field picker including security, accessibility, error handling and review; **1–3 additional weeks** for robust repeating-list selection and multi-row validation. Browser-isolated fidelity or remote screenshots can add several weeks and deployment complexity. Estimates exclude broad redesign, new dependencies, and unknown cross-browser/security findings.
 
 Proceed only if a prototype demonstrates useful discovery on representative snapshots, correct node-to-parser mapping, acceptable keyboard/screen-reader navigation, bounded processing, and no unintended resource requests. Otherwise retain manual Lab and defer; assign an owner and release decision after discovery. Existing project constraints include no new app runtime dependencies and preserving API/schema compatibility ([`AGENTS.md`](../../../AGENTS.md)).
+
+## Decision (release owner)
+
+Recorded 2027-01-01 in the [release decisions](2026-12-31-web-ui-approachability.md#release-decisions-2027-01-01): **deferred for the v0.6.0 release.** No prototype is authorized now; manual Selector Lab (including the seven starter patterns) remains the selector workflow. Owner = release owner; revisit trigger = participant testing surfaces selector-entry blockers as the obstacle to useful output.

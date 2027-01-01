@@ -21,7 +21,7 @@ Make SiftLab approachable to people new to the product, including people with li
 
 ## Design and accessibility
 
-Create a complete visual reset: clean, welcoming, and coherent, with both light and dark themes. Design core workflows for desktop and phones, including iPhone Safari. Establish reusable components, typography, spacing, interaction states, and plain-language conventions; avoid a build-heavy SPA or external CDN unless separately approved.
+Create a complete visual reset: clean, welcoming, and coherent, with both light and dark themes. Design core workflows for desktop and for phone-width viewports; real-device Safari verification is deferred for this release (owner decision 2027-01-01, recorded in the [implementation plan](../plans/2026-12-31-web-ui-approachability.md#release-decisions-2027-01-01)), with phone layouts verified at 375px in Chromium. Establish reusable components, typography, spacing, interaction states, and plain-language conventions; avoid a build-heavy SPA or external CDN unless separately approved.
 
 Use a practical accessibility baseline: keyboard operation and visible focus, meaningful labels, readable contrast in both themes, responsive layouts, and understandable status and error feedback. Test these behaviors and document remaining gaps; this is not a claim of WCAG certification.
 

@@ -2,6 +2,31 @@
 
 All notable changes to **SiftLab** will be documented in this file and published in GitHub Releases.
 
+## [0.6.0] - 2027-01-01
+
+### Added
+- Light and dark themes with a pre-paint theme bootstrap, an operating-system preference default, and an accessible header toggle.
+- Guided two-path entry on the Jobs page (immediate output vs. structured extraction) with advanced options kept in reach.
+- Plain-language subtitles on every workflow page, a breadcrumb on job detail, and empty states that explain the state and offer a next action (filtered jobs, profiles, watches, changes, Selector Lab).
+- "What to do next" guidance on job detail for queued, blocked, failed, cancelled, and pruned-result jobs, plus a labeled Preview/Download split that only offers downloads when artifacts exist.
+- An HTML 404 page for missing or pruned jobs with next actions, instead of a JSON error.
+- Seven generic Selector Lab starter patterns (page title, meta description, canonical URL, main content, link list, image gallery, table rows) with a labeled picker, restricted to selector features profiles already support.
+- A "What watch diffs compare" callout stating the `row_index=0` scope, and `(pruned)` markers on watch job references that no longer exist.
+- `scripts/ui_checks.py`: reproducible browser checks (contrast, labels, headings, horizontal overflow, keyboard focus, theme persistence, and failure states) against a running instance.
+- External scheduling recipe (`docs/automation-recipe.md`) covering cron, systemd timers, MCP-driven checks, and the Atom feed.
+
+### Changed
+- Job failures are explained in plain language on job detail; the raw `error_summary` stays visible next to it. Stored, API, and MCP values are unchanged.
+- DNS resolution failures are no longer framed as `Blocked:` in the UI submission error; genuine policy rejections keep that wording.
+- Watch checks now honor the per-key queued-job cap (`429`), matching ordinary job creation.
+- Failed scrape submissions re-render the jobs page with an announced inline error instead of a bare fragment (status codes and messages preserved).
+- Header, navigation, and status groups wrap on narrow screens; the stylesheet now defines the ~50 utility classes templates reference (including skip-link focus styles) plus light-theme overrides for them.
+- The release workflow pushes only versioned image tags and promotes `:latest` after the smoke test passes, so a failed run can no longer mutate the default tag.
+
+### Fixed
+- Selector Lab row controls and the raw JSON textarea carry accessible names; lab output wraps and selector rows stack at phone widths.
+- Job detail polling no longer throws a redeclaration error when HTMX re-renders the page.
+
 ## [0.5.3] - 2026-12-31
 
 ### Fixed
@@ -15,6 +40,19 @@ All notable changes to **SiftLab** will be documented in this file and published
 - Align application, browser worker, and MCP server versions for clean-checkout CI.
 - Advertise the existing changes and stats MCP tools, and omit the watch filter when not supplied.
 - Restore accidentally removed MCP regression tests.
+
+## [0.5.1] - 2026-12-31
+
+### Changed
+- README MCP tool list reconciled with the adapter; deferred items moved to `v0.5.1+` in `architecture.md`; Ruff import cleanups.
+
+## [0.5.0] - 2026-12-31
+
+### Added
+- MCP parity: watch lifecycle tools (`siftlab_create_watch`, `siftlab_list_watches`, `siftlab_delete_watch`, `siftlab_check_watch`, `siftlab_diff_watch`), change and stats tools (`siftlab_list_changes`, `siftlab_get_stats`), and submit-only `siftlab_scrape_batch` with passive tool-call logging.
+
+### Changed
+- Design and architecture notes reconciled; homelab and personal details scrubbed from the repository.
 
 ## [0.4.1] - 2026-12-31
 

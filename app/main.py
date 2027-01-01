@@ -940,16 +940,16 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         return Response(content=xml, media_type="application/atom+xml; charset=utf-8")
 
     # --- Dark-Slate HTMX Web UI ---
-    @app.get("/", response_class=HTMLResponse)
-    @app.get("/jobs", response_class=HTMLResponse)
-    async def ui_jobs(
+    async def render_jobs_page(
         request: Request,
+        *,
         status: str = "",
         search: str = "",
         page: int = 1,
+        error: str | None = None,
+        error_status: int = 200,
     ) -> Response:
-        if not await is_admin(request):
-            return RedirectResponse("/login", status_code=303)
+        """Render the jobs list, optionally carrying an inline error message."""
         safe_page = max(1, page)
         offset = (safe_page - 1) * JOBS_PAGE_SIZE
         status_filter = status.strip() or None
@@ -985,8 +985,22 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "page": safe_page,
                 "total_pages": total_pages,
                 "total_jobs": total_jobs,
+                "error": error,
             },
+            status_code=error_status,
         )
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/jobs", response_class=HTMLResponse)
+    async def ui_jobs(
+        request: Request,
+        status: str = "",
+        search: str = "",
+        page: int = 1,
+    ) -> Response:
+        if not await is_admin(request):
+            return RedirectResponse("/login", status_code=303)
+        return await render_jobs_page(request, status=status, search=search, page=page)
 
     @app.post("/ui/jobs", response_class=HTMLResponse)
     async def ui_create_job(
@@ -1000,9 +1014,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return RedirectResponse("/login", status_code=303)
         _check_csrf_origin(request)
         if mode not in VALID_MODES:
-            return HTMLResponse(
-                "<div class='text-rose-400 text-sm p-2'>Invalid fetch mode.</div>",
-                status_code=400,
+            return await render_jobs_page(
+                request, error="Invalid fetch mode.", error_status=400
             )
         resolved_profile_id: str | None = None
         if profile_id == AUTO_PROFILE_ID:
@@ -1011,15 +1024,13 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             resolved_profile_id = str(matched["id"]) if matched else None
         elif profile_id:
             if await asyncio.to_thread(store.get_profile, profile_id) is None:
-                return HTMLResponse(
-                    f"<div class='text-rose-400 text-sm p-2'>{PROFILE_NOT_FOUND_ERROR}</div>",
-                    status_code=404,
+                return await render_jobs_page(
+                    request, error=PROFILE_NOT_FOUND_ERROR, error_status=404
                 )
             resolved_profile_id = profile_id
         if not await asyncio.to_thread(artifacts.has_free_space, cfg.min_free_disk_bytes):
-            return HTMLResponse(
-                f"<div class='text-rose-400 text-sm p-2'>{DISK_LOW_ERROR}</div>",
-                status_code=507,
+            return await render_jobs_page(
+                request, error=DISK_LOW_ERROR, error_status=507
             )
         try:
             await async_validate_and_pin_host(
@@ -1028,8 +1039,12 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 allowed_ports=cfg.ssrf_allowed_ports,
             )
         except SSRFBlockedError as exc:
-            escaped = html_lib.escape(str(exc))
-            return HTMLResponse(f"<div class='text-rose-400 text-sm p-2'>Blocked: {escaped}</div>", status_code=400)
+            # Jinja escapes the message when rendering the error region.
+            return await render_jobs_page(
+                request,
+                error=f"Blocked: {exc}",
+                error_status=400,
+            )
         job = await asyncio.to_thread(
             store.create_job,
             url=url,
@@ -1045,7 +1060,19 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return RedirectResponse("/login", status_code=303)
         job = await asyncio.to_thread(store.get_job, job_id)
         if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
+            bw_missing = await browser_client.health()
+            return templates.TemplateResponse(
+                request,
+                "job_missing.html",
+                {
+                    "active_nav": "jobs",
+                    "version": __version__,
+                    "bw_status": bw_missing.get("status", "unavailable"),
+                    "job_id": job_id,
+                    "retention_days": cfg.artifact_retention_days,
+                },
+                status_code=404,
+            )
         bw = await browser_client.health()
         markdown, json_text, csv_text, raw_slice, attempts, fields, items = (
             await asyncio.gather(
@@ -1061,6 +1088,10 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
         raw_html_slice = cast(tuple[bytes, int, bool] | None, raw_slice)
         raw_html = raw_html_slice[0].decode("utf-8", errors="replace") if raw_html_slice else ""
         json_text_str = cast(str | None, json_text)
+        artifacts_pruned = bool(
+            job.get("status") == "completed"
+            and not (markdown or json_text_str or csv_text or raw_html)
+        )
         metadata: dict[str, Any] | None = None
         if json_text_str:
             try:
@@ -1085,6 +1116,8 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
                 "json_text": json_text_str or "",
                 "csv_text": csv_text or "",
                 "raw_html": raw_html,
+                "artifacts_pruned": artifacts_pruned,
+                "retention_days": cfg.artifact_retention_days,
             },
         )
 

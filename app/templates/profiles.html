@@ -11,6 +11,8 @@
 
 <div class="bg-panel border border-line rounded-lg p-5 mb-5">
   <h2 id="profile-form-title" class="text-xs uppercase tracking-wider text-slate-400 mb-3">Create Profile</h2>
+  <div id="profile-error" role="alert"
+       class="hidden mb-3 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
   <form id="profile-form" onsubmit="saveProfileForm(event)" class="grid md:grid-cols-3 gap-3">
     <input type="hidden" name="profile_id" value="" />
     <input name="name" required aria-label="Profile name" placeholder="Profile name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
@@ -55,7 +57,9 @@
         </td>
       </tr>
       {% else %}
-      <tr><td colspan="6" class="px-4 py-8 text-center text-slate-400">No profiles saved yet.</td></tr>
+      <tr><td colspan="6" class="px-4 py-8 text-center text-slate-400" id="profiles-empty">
+        No profiles yet. <a href="/lab" class="text-accent hover:underline">Create one in Selector Lab</a>.
+      </td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -84,12 +88,13 @@
   }
   async function saveProfileForm(ev) {
     ev.preventDefault();
+    siftlabClearError('profile-error');
     const f = ev.target.elements;
     let selectors = [];
     try {
       selectors = f.selectors.value.trim() ? JSON.parse(f.selectors.value) : [];
     } catch (e) {
-      alert('Invalid selectors JSON: ' + e);
+      siftlabShowError('profile-error', 'Invalid selectors JSON: ' + e.message);
       return;
     }
     const profileId = f.profile_id.value.trim();
@@ -110,16 +115,17 @@
     if (res.ok) {
       location.reload();
     } else {
-      alert((await res.json()).detail || 'Failed to save profile');
+      siftlabShowError('profile-error', await siftlabApiError(res, 'Failed to save profile.'));
     }
   }
   async function deleteProfile(profileId, name) {
     if (!confirm('Delete profile "' + name + '"?')) return;
+    siftlabClearError('profile-error');
     const res = await fetch('/api/v1/profiles/' + encodeURIComponent(profileId), { method: 'DELETE' });
     if (res.ok) {
       location.reload();
     } else {
-      alert((await res.json()).detail || 'Failed to delete profile');
+      siftlabShowError('profile-error', await siftlabApiError(res, 'Failed to delete profile.'));
     }
   }
 </script>

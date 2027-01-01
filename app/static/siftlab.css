@@ -327,3 +327,76 @@ textarea:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* ----------------------------------------------------------
+   Light theme (data-theme="light" on <html>, set before paint)
+   ---------------------------------------------------------- */
+[data-theme="light"] {
+  --canvas: #f8fafc;
+  --panel: #ffffff;
+  --card: #f1f5f9;
+  --line: #cbd5e1;
+  --accent: #0369a1;
+  color-scheme: light;
+}
+
+[data-theme="light"] body {
+  color: #0f172a;
+}
+
+/* Text utilities that hardcode dark-theme values */
+[data-theme="light"] .text-white { color: #0f172a; }
+[data-theme="light"] .text-slate-100 { color: #0f172a; }
+[data-theme="light"] .text-slate-200 { color: #1e293b; }
+[data-theme="light"] .text-slate-300 { color: #334155; }
+[data-theme="light"] .text-slate-400 { color: #475569; }
+[data-theme="light"] .text-slate-500 { color: #64748b; }
+[data-theme="light"] .text-emerald-200 { color: #065f46; }
+[data-theme="light"] .text-emerald-300 { color: #065f46; }
+[data-theme="light"] .text-emerald-400 { color: #065f46; }
+[data-theme="light"] .text-amber-300 { color: #92400e; }
+[data-theme="light"] .text-amber-400 { color: #92400e; }
+[data-theme="light"] .text-rose-200 { color: #9f1239; }
+[data-theme="light"] .text-rose-300 { color: #9f1239; }
+[data-theme="light"] .text-rose-400 { color: #9f1239; }
+[data-theme="light"] .text-sky-300 { color: #075985; }
+
+/* Surfaces and fills */
+[data-theme="light"] .bg-panel\/90 { background-color: rgba(255, 255, 255, 0.92); }
+[data-theme="light"] .bg-accent { background-color: #0ea5e9; }
+[data-theme="light"] .bg-emerald-400 { background-color: #059669; }
+[data-theme="light"] .bg-amber-400 { background-color: #d97706; }
+[data-theme="light"] .bg-emerald-950 { background-color: #d1fae5; }
+[data-theme="light"] .bg-emerald-950\/60 { background-color: #d1fae5; }
+[data-theme="light"] .bg-amber-950 { background-color: #fef3c7; }
+[data-theme="light"] .bg-rose-950 { background-color: #ffe4e6; }
+[data-theme="light"] .bg-rose-950\/60 { background-color: #ffe4e6; }
+[data-theme="light"] .bg-sky-950 { background-color: #e0f2fe; }
+[data-theme="light"] .bg-slate-800 { background-color: #e2e8f0; }
+
+/* Badge and button borders */
+[data-theme="light"] .border-emerald-700\/50 { border-color: #6ee7b7; }
+[data-theme="light"] .border-emerald-700\/60 { border-color: #6ee7b7; }
+[data-theme="light"] .border-amber-700\/50 { border-color: #fcd34d; }
+[data-theme="light"] .border-rose-700\/50 { border-color: #fda4af; }
+[data-theme="light"] .border-rose-700\/60 { border-color: #fda4af; }
+[data-theme="light"] .border-sky-700\/50 { border-color: #7dd3fc; }
+[data-theme="light"] .border-slate-700 { border-color: #94a3b8; }
+
+/* Hover states */
+[data-theme="light"] .hover\:bg-card\/50:hover { background-color: rgba(241, 245, 249, 0.8); }
+[data-theme="light"] .hover\:bg-rose-900:hover { background-color: #ffe4e6; }
+[data-theme="light"] .hover\:text-white:hover { color: #0f172a; }
+
+/* Artifact tabs */
+[data-theme="light"] .artifact-tab {
+  background-color: #f1f5f9;
+  color: #334155;
+}
+[data-theme="light"] .artifact-tab:hover {
+  color: #0f172a;
+}
+[data-theme="light"] .artifact-tab.active {
+  background-color: #0ea5e9;
+  color: #020617;
+}

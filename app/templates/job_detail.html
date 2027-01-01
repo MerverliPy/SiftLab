@@ -1,6 +1,14 @@
 {% extends "base.html" %}
 {% block title %}Job {{ job.id }} — SiftLab{% endblock %}
 {% block content %}
+<nav aria-label="Breadcrumb" class="text-xs text-slate-400 mb-3 flex items-center gap-1.5">
+  <a href="/jobs" class="text-accent hover:underline">Jobs</a>
+  <span aria-hidden="true">/</span>
+  <span>Job {{ job.id }}</span>
+</nav>
+<h1 class="text-lg font-semibold text-white mb-3">Job {{ job.id }}</h1>
+<div id="job-detail-error" role="alert"
+     class="hidden mb-3 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
 <div class="bg-panel border border-line rounded-lg p-5 mb-5"
      {% if job.status in ['queued', 'running'] %}hx-get="/jobs/{{ job.id }}" hx-trigger="every 2s" hx-select="main" hx-target="main" hx-swap="outerHTML"{% endif %}>
   <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
@@ -31,11 +39,44 @@
         <button type="submit" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Re-run</button>
       </form>
       <a href="/lab?job_id={{ job.id }}" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Open in Selector Lab</a>
-      <a href="/api/v1/jobs/{{ job.id }}/artifacts/markdown" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Markdown</a>
-      <a href="/api/v1/jobs/{{ job.id }}/artifacts/json" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">JSON</a>
-      <a href="/api/v1/jobs/{{ job.id }}/artifacts/csv" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">CSV</a>
-      <a href="/api/v1/jobs/{{ job.id }}/artifacts/html" download="raw.html" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">HTML</a>
     </div>
+  </div>
+
+  <div id="next-steps" class="mt-4 rounded-md border border-line bg-canvas px-3 py-2.5 text-xs text-slate-300">
+    <h2 class="text-xs uppercase tracking-wider text-slate-400 mb-1">What to do next</h2>
+    {% if job.status in ['queued', 'running'] %}
+    <p>Waiting for a worker to fetch this page. This view refreshes every 2 seconds while the job runs; results appear below once the fetch finishes.</p>
+    {% elif job.status == 'blocked' %}
+    <p>
+      The site refused this fetch{% if job.error_summary %}: {{ job.error_summary }}{% endif %}.
+      SiftLab does not bypass anti-bot challenges or CAPTCHAs.
+      Next: use Re-run with a different fetch mode (HTTP or dynamic), or read the
+      escalation trace below for the reason each attempt failed.
+    </p>
+    {% elif job.status == 'failed' %}
+    <p>
+      The job did not finish{% if job.error_summary %}: {{ job.error_summary }}{% endif %}.
+      Next: check the URL for typos, then use Re-run. The escalation trace below shows every attempt.
+    </p>
+    {% elif job.status == 'cancelled' %}
+    <p>You cancelled this job. Use Re-run to start it again.</p>
+    {% elif artifacts_pruned %}
+    <p>
+      No saved results are available for this run. They may have been removed after the
+      {{ retention_days }}-day retention window, or this run produced no output.
+      Use Re-run to capture them again.
+    </p>
+    {% else %}
+    <p>Results are ready: preview them below, then download Markdown, JSON, CSV, or HTML.</p>
+    {% endif %}
+  </div>
+
+  <div id="downloads" class="mt-4 flex flex-wrap items-center gap-2">
+    <span class="text-xs uppercase tracking-wider text-slate-400 mr-1">Download results</span>
+    <a href="/api/v1/jobs/{{ job.id }}/artifacts/markdown" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">Markdown</a>
+    <a href="/api/v1/jobs/{{ job.id }}/artifacts/json" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">JSON</a>
+    <a href="/api/v1/jobs/{{ job.id }}/artifacts/csv" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">CSV</a>
+    <a href="/api/v1/jobs/{{ job.id }}/artifacts/html" download="raw.html" class="px-3 py-1.5 rounded-md bg-card border border-line text-xs hover:border-accent">HTML</a>
   </div>
 
   <h2 class="text-xs uppercase tracking-wider text-slate-400 mt-5 mb-2">Escalation Trace</h2>
@@ -156,18 +197,22 @@
 
 <div class="bg-panel border border-line rounded-lg p-4" id="artifact-viewer">
   <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-    <div class="flex flex-wrap items-center gap-2" role="tablist" aria-label="Job artifacts">
-      <button type="button" role="tab" class="artifact-tab active" data-artifact-tab="markdown" onclick="showArtifactTab('markdown')">Markdown</button>
-      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="json" onclick="showArtifactTab('json')">JSON</button>
-      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="csv" onclick="showArtifactTab('csv')">CSV</button>
-      <button type="button" role="tab" class="artifact-tab" data-artifact-tab="raw" onclick="showArtifactTab('raw')">Raw HTML</button>
+    <div class="flex flex-wrap items-center gap-3">
+      <span class="text-xs uppercase tracking-wider text-slate-400">Preview</span>
+      <div class="flex flex-wrap items-center gap-2" role="tablist" aria-label="Job artifacts">
+        <button type="button" role="tab" class="artifact-tab active" data-artifact-tab="markdown" onclick="showArtifactTab('markdown')">Markdown</button>
+        <button type="button" role="tab" class="artifact-tab" data-artifact-tab="json" onclick="showArtifactTab('json')">JSON</button>
+        <button type="button" role="tab" class="artifact-tab" data-artifact-tab="csv" onclick="showArtifactTab('csv')">CSV</button>
+        <button type="button" role="tab" class="artifact-tab" data-artifact-tab="raw" onclick="showArtifactTab('raw')">Raw HTML</button>
+      </div>
     </div>
     <button type="button" id="copy-artifact-btn" onclick="copyArtifactText()" class="px-2.5 py-1 rounded bg-accent text-slate-950 text-xs font-semibold">Copy</button>
   </div>
-  <pre id="artifact-panel-markdown" class="artifact-panel text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ markdown or "No Markdown captured yet." }}</pre>
-  <pre id="artifact-panel-json" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or "No JSON captured yet." }}</pre>
-  <pre id="artifact-panel-csv" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ csv_text or "No CSV captured yet." }}</pre>
-  <pre id="artifact-panel-raw" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ raw_html or "No raw HTML captured yet." }}</pre>
+  {% set pruned_note = "No saved results are available for this run. They may have been removed after the " ~ retention_days ~ "-day retention window, or this run produced no output. Use Re-run to capture them again." %}
+  <pre id="artifact-panel-markdown" class="artifact-panel text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ markdown or (pruned_note if artifacts_pruned else "No Markdown captured yet.") }}</pre>
+  <pre id="artifact-panel-json" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ json_text or (pruned_note if artifacts_pruned else "No JSON captured yet.") }}</pre>
+  <pre id="artifact-panel-csv" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ csv_text or (pruned_note if artifacts_pruned else "No CSV captured yet.") }}</pre>
+  <pre id="artifact-panel-raw" class="artifact-panel hidden text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-96 overflow-auto bg-canvas border border-line rounded p-3">{{ raw_html or (pruned_note if artifacts_pruned else "No raw HTML captured yet.") }}</pre>
 </div>
 <script>
   let activeArtifactTab = 'markdown';
@@ -195,11 +240,12 @@
     }
   }
   async function cancelJob(jobId) {
+    siftlabClearError('job-detail-error');
     const res = await fetch('/api/v1/jobs/' + encodeURIComponent(jobId) + '/cancel', { method: 'POST' });
     if (res.ok) {
       location.reload();
     } else {
-      alert((await res.json()).detail || 'Failed to cancel job');
+      siftlabShowError('job-detail-error', await siftlabApiError(res, 'Failed to cancel job.'));
     }
   }
 </script>

@@ -2,6 +2,18 @@
 {% block title %}Jobs — SiftLab{% endblock %}
 {% block content %}
 
+<div class="mb-4">
+  <h1 class="text-lg font-semibold text-white">Jobs</h1>
+  <p class="text-xs text-slate-400">Start a scrape, then follow it from queue to results and downloads.</p>
+</div>
+
+{% if error %}
+<div id="job-form-error" role="alert"
+     class="mb-4 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200">
+  {{ error }}
+</div>
+{% endif %}
+
 <!-- Guided Entry Choice -->
 <div id="entry-choice" class="mb-6" role="region" aria-label="Choose extraction path">
   <h2 class="text-sm font-semibold text-slate-300 mb-3">What would you like to do?</h2>
@@ -208,7 +220,16 @@
       {% else %}
       <tr>
         <td colspan="5" class="px-4 py-8 text-center text-slate-400 text-sm">
-          No jobs yet. Paste a URL above to run your first scrape.
+          {% if filter_search or filter_status %}
+          <div id="jobs-empty-filtered">
+            <p class="mb-2">No jobs match{% if filter_status %} status “{{ filter_status }}”{% endif %}{% if filter_search %} matching “{{ filter_search }}”{% endif %}.</p>
+            <a href="/jobs" class="text-accent hover:underline">Clear filters</a>
+          </div>
+          {% else %}
+          <div id="jobs-empty">
+            No jobs yet. Paste a URL above to run your first scrape.
+          </div>
+          {% endif %}
         </td>
       </tr>
       {% endfor %}

@@ -4,6 +4,8 @@
 <div class="grid md:grid-cols-2 gap-5">
   <div class="bg-panel border border-line rounded-lg p-5">
     <h1 class="text-base font-semibold text-white mb-3">API Keys (Admin Only)</h1>
+    <div id="settings-error" role="alert"
+         class="hidden mb-3 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
     <form id="create-key-form" method="post" action="/api/v1/keys" onsubmit="generateApiKey(event)" class="space-y-3 mb-5">
       <input name="name" required aria-label="API key name" placeholder="e.g. opencode-agent" class="w-full px-3 py-2 rounded-md bg-canvas border border-line text-sm text-white" />
       <div class="flex flex-wrap gap-3 text-xs text-slate-300">
@@ -42,12 +44,13 @@
 <script>
   async function generateApiKey(ev) {
     ev.preventDefault();
+    siftlabClearError('settings-error');
     const form = ev.target;
     const formData = new FormData(form);
     const res = await fetch('/api/v1/keys', { method: 'POST', body: formData });
     const data = await res.json();
     if (!res.ok) {
-      alert(data.detail || 'Failed to generate API key');
+      siftlabShowError('settings-error', data.detail || 'Failed to generate API key.');
       return;
     }
     document.getElementById('new-key-value').textContent = data.raw_key || '';
@@ -90,11 +93,12 @@
   }
   async function revokeApiKey(keyId, name) {
     if (!confirm('Revoke API key "' + name + '"?')) return;
+    siftlabClearError('settings-error');
     const res = await fetch('/api/v1/keys/' + encodeURIComponent(keyId), { method: 'DELETE' });
     if (res.ok) {
       location.reload();
     } else {
-      alert((await res.json()).detail || 'Failed to revoke key');
+      siftlabShowError('settings-error', await siftlabApiError(res, 'Failed to revoke key.'));
     }
   }
 </script>

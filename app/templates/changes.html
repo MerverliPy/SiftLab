@@ -10,6 +10,9 @@
     <a href="/api/v1/changes/feed.atom" class="px-3 py-1.5 rounded bg-card border border-line hover:border-accent text-xs font-mono text-accent">Atom Feed</a>
   </div>
 
+  <div id="watch-error" role="alert"
+       class="hidden mb-3 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
+
   <div class="grid md:grid-cols-5 gap-2 mb-4">
     <input id="watch-name" aria-label="Watch name" placeholder="Watch name" class="px-3 py-2 rounded-md bg-canvas border border-line text-xs text-white" />
     <input id="watch-url" type="url" aria-label="Watch URL" placeholder="https://example.com/product" class="md:col-span-2 px-3 py-2 rounded-md bg-canvas border border-line text-xs font-mono text-white" />
@@ -39,7 +42,10 @@
       </div>
     </div>
     {% else %}
-    <div class="text-xs text-slate-400">No watches configured yet.</div>
+    <div id="watches-empty" class="text-xs text-slate-400">
+      No watches yet. A watch re-checks a URL on demand and diffs the extracted
+      first row against its pinned baseline snapshot. Add one above to get started.
+    </div>
     {% endfor %}
   </div>
 </div>
@@ -69,38 +75,47 @@
       </div>
     </div>
     {% else %}
-    <div class="text-xs text-slate-400">No field changes recorded yet.</div>
+    <div id="changes-empty" class="text-xs text-slate-400">
+      No changes yet. Entries appear after a watch check completes; only the
+      first extracted row (<span class="font-mono">row_index=0</span>) is compared.
+    </div>
     {% endfor %}
   </div>
 </div>
 
 <script>
   async function createWatch() {
+    siftlabClearError('watch-error');
     const name = document.getElementById('watch-name').value.trim();
     const url = document.getElementById('watch-url').value.trim();
     const profileId = document.getElementById('watch-profile').value || null;
-    if (!name || !url) return alert('Enter watch name and URL');
+    if (!name || !url) {
+      siftlabShowError('watch-error', 'Enter a watch name and URL.');
+      return;
+    }
     const res = await fetch('/api/v1/watches', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ name, url, profile_id: profileId })
     });
     if (res.ok) location.reload();
-    else alert((await res.json()).detail || 'Failed to create watch');
+    else siftlabShowError('watch-error', await siftlabApiError(res, 'Failed to create watch.'));
   }
   async function checkWatch(watchId) {
+    siftlabClearError('watch-error');
     const res = await fetch('/api/v1/watches/' + encodeURIComponent(watchId) + '/check', { method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       window.location.href = '/jobs/' + encodeURIComponent(data.job.id);
     } else {
-      alert((await res.json()).detail || 'Failed to enqueue watch check');
+      siftlabShowError('watch-error', await siftlabApiError(res, 'Failed to enqueue watch check.'));
     }
   }
   async function deleteWatch(watchId) {
+    siftlabClearError('watch-error');
     const res = await fetch('/api/v1/watches/' + encodeURIComponent(watchId), { method: 'DELETE' });
     if (res.ok) location.reload();
-    else alert((await res.json()).detail || 'Failed to delete watch');
+    else siftlabShowError('watch-error', await siftlabApiError(res, 'Failed to delete watch.'));
   }
 </script>
 {% endblock %}

@@ -5,6 +5,9 @@
   <h1 class="text-lg font-semibold text-white mb-1">Adaptive Selector Lab</h1>
   <p class="text-xs text-slate-400 mb-4">Snapshot-first testing (flat fields, optional CSS <code>attr</code> such as <code>href</code>/<code>content</code>, repeating rows via <code>item_selector</code>, plus embedded JSON-LD/OpenGraph metadata). Test selectors instantly against a captured HTML snapshot without re-fetching.</p>
 
+  <div id="lab-error" role="alert"
+       class="hidden mb-4 rounded-md border border-rose-700/60 bg-rose-950 px-3 py-2 text-sm text-rose-200"></div>
+
   <form method="get" action="/lab" class="flex flex-wrap gap-3 items-center mb-4">
     <label for="lab-snapshot-select" class="text-xs text-slate-300">Snapshot Job:</label>
     <select id="lab-snapshot-select" name="job_id" onchange="this.form.submit()" class="flex-1 min-w-[240px] px-3 py-1.5 rounded-md bg-canvas border border-line text-xs font-mono text-white">
@@ -197,6 +200,7 @@
     }
     async function runLabTest() {
       const out = document.getElementById('lab-output');
+      siftlabClearError('lab-error');
       try {
         const selectors = JSON.parse(document.getElementById('lab-selectors').value);
         const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
@@ -213,17 +217,27 @@
           })
         });
         const data = await res.json();
+        if (!res.ok) {
+          out.textContent = JSON.stringify(data, null, 2);
+          siftlabShowError('lab-error', data.detail || 'Selector test failed.');
+          return;
+        }
         out.textContent = JSON.stringify(data, null, 2);
         renderItemsTable(data);
       } catch (e) {
         out.textContent = 'Error: ' + e;
+        siftlabShowError('lab-error', 'Selector test failed: ' + e.message);
       }
     }
     async function saveProfile() {
       const out = document.getElementById('lab-output');
+      siftlabClearError('lab-error');
       try {
         const name = document.getElementById('profile-name').value.trim();
-        if (!name) return alert('Enter a profile name');
+        if (!name) {
+          siftlabShowError('lab-error', 'Enter a profile name before saving.');
+          return;
+        }
         const selectors = JSON.parse(document.getElementById('lab-selectors').value);
         const itemSelector = document.getElementById('lab-item-selector').value.trim() || null;
         const itemSelectorType = document.getElementById('lab-item-selector-type').value;
@@ -268,14 +282,20 @@
           editingProfileId = data.id;
           sel.value = data.id;
           document.getElementById('lab-save-profile-btn').textContent = 'Update Profile';
+        } else {
+          siftlabShowError('lab-error', data.detail || 'Failed to save profile.');
         }
       } catch (e) {
         out.textContent = 'Error: ' + e;
+        siftlabShowError('lab-error', 'Failed to save profile: ' + e.message);
       }
     }
   </script>
   {% else %}
-  <div class="text-sm text-slate-400">Run a scrape on the Jobs page first to capture an HTML snapshot.</div>
+  <div id="lab-empty" class="text-sm text-slate-400">
+    Run a scrape on the <a href="/jobs" class="text-accent hover:underline">Jobs page</a>
+    first to capture an HTML snapshot, then come back to test selectors against it.
+  </div>
   {% endif %}
 </div>
 {% endblock %}

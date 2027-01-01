@@ -1,9 +1,24 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" class="dark" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{% block title %}SiftLab{% endblock %} — Self-Hosted Adaptive Web Extraction</title>
+  <script>
+    // Apply the stored (or system) theme before first paint to avoid a flash.
+    (function () {
+      var theme = 'dark';
+      try {
+        var stored = localStorage.getItem('siftlab-theme');
+        if (stored === 'light' || stored === 'dark') {
+          theme = stored;
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          theme = 'light';
+        }
+      } catch (e) { /* storage unavailable: keep dark */ }
+      document.documentElement.setAttribute('data-theme', theme);
+    })();
+  </script>
   <link rel="stylesheet" href="/static/siftlab.css" />
   <script src="/static/htmx.min.js"></script>
 </head>
@@ -31,14 +46,64 @@
           <span class="w-2 h-2 rounded-full {% if bw_status == 'online' %}bg-emerald-400{% else %}bg-amber-400{% endif %}"></span>
           Browser Worker: {{ bw_status }}
         </span>
+        <button type="button" id="theme-toggle" aria-label="Switch to light theme" aria-pressed="false"
+          class="px-2.5 py-1 rounded-full border border-line bg-card text-slate-300 hover:text-white">
+          <span aria-hidden="true">◐</span> <span id="theme-toggle-label">Dark</span>
+        </button>
         <form method="post" action="/logout">
           <button type="submit" class="text-slate-400 hover:text-white">Logout</button>
         </form>
       </div>
     </div>
   </header>
+  <script>
+    (function () {
+      var btn = document.getElementById('theme-toggle');
+      if (!btn) return;
+      function apply(theme) {
+        document.documentElement.setAttribute('data-theme', theme);
+        var next = theme === 'light' ? 'dark' : 'light';
+        btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
+        btn.setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
+        var label = document.getElementById('theme-toggle-label');
+        if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
+      }
+      apply(document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+      btn.addEventListener('click', function () {
+        var current = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+        var next = current === 'light' ? 'dark' : 'light';
+        try { localStorage.setItem('siftlab-theme', next); } catch (e) { /* ignore */ }
+        apply(next);
+      });
+    })();
+  </script>
   <main id="main" class="max-w-7xl mx-auto px-4 py-6" tabindex="-1">
     {% block content %}{% endblock %}
   </main>
+  <script>
+    // Shared inline error handling: report failures in an inline region instead
+    // of a blocking modal dialog, which screen readers announce inconsistently.
+    function siftlabShowError(regionId, message) {
+      var el = document.getElementById(regionId);
+      if (!el) return;
+      el.textContent = message;
+      el.classList.remove('hidden');
+    }
+    function siftlabClearError(regionId) {
+      var el = document.getElementById(regionId);
+      if (!el) return;
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+    // Extract the FastAPI `detail` message from a failed JSON response.
+    async function siftlabApiError(res, fallback) {
+      try {
+        var data = await res.json();
+        return data && data.detail ? data.detail : fallback;
+      } catch (e) {
+        return fallback;
+      }
+    }
+  </script>
 </body>
 </html>

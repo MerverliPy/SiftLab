@@ -218,7 +218,7 @@ def test_main_content_pattern_captures_the_page_body(tmp_path: Path):
 ROW_PATTERN_EXPECTATIONS = {
     "link_list": (2, {"link": "/home", "label": "Home"}),
     "image_gallery": (2, {"src": "/img/widget-front.jpg", "alt": "Widget front view"}),
-    "table_rows": (3, {"product": "Widget", "price": "$10"}),
+    "table_rows": (3, {"cell_1": "Widget", "cell_2": "$10"}),
 }
 
 

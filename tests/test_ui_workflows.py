@@ -67,6 +67,21 @@ def test_every_page_has_exactly_one_h1(tmp_path: Path):
         assert resp.text.count("<h1") == 1, f"{page} must have exactly one <h1>"
 
 
+def test_workflow_pages_explain_themselves_under_the_heading(tmp_path: Path):
+    """Jobs, Lab, profiles, changes and job detail need a plain-language subtitle."""
+    client = _client(tmp_path)
+    store = SqliteJobStore(_make_settings(tmp_path).db_path)
+    job = store.create_job("https://example.com/article", mode="auto")
+
+    for page in ["/jobs", "/lab", "/profiles", "/changes", f"/jobs/{job['id']}"]:
+        resp = client.get(page)
+        after_h1 = resp.text.split("</h1>", 1)
+        assert len(after_h1) == 2, f"{page} must close its h1"
+        assert "<p" in after_h1[1][:300], (
+            f"{page} needs a plain-language subtitle directly under its heading"
+        )
+
+
 def test_jobs_page_heading_explains_the_page(tmp_path: Path):
     """The jobs page heading must name the page in plain language."""
     resp = _client(tmp_path).get("/jobs")
@@ -298,6 +313,9 @@ def test_completed_job_with_pruned_artifacts_explains_retention(tmp_path: Path):
     assert "retention" in section.lower(), "Explain why results are missing"
     assert "Re-run" in section, "Offer a way to get results again"
     assert "No Markdown captured yet." not in resp.text
+    assert 'id="downloads"' not in resp.text, (
+        "Download links must be hidden when there is nothing to download"
+    )
 
 
 # ============================================================

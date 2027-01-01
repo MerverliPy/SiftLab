@@ -266,6 +266,10 @@ def test_ui_renders_cancel_rerun_profile_actions_and_key_revoke_controls(tmp_pat
     client = TestClient(app)
     client.post("/login", data={"password": "test-password"})
     client.post("/api/v1/keys", data={"name": "k1", "scopes": ["jobs:read"]})
+    # Download controls only render when there is an artifact to download.
+    FileArtifactStore(cfg.artifacts_dir).save_text(
+        job["id"], "raw.html", "<html><body><h1>Hi</h1></body></html>"
+    )
 
     detail = client.get(f"/jobs/{job['id']}")
     assert detail.status_code == 200

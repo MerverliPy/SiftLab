@@ -46,7 +46,7 @@
           <span class="w-2 h-2 rounded-full {% if bw_status == 'online' %}bg-emerald-400{% else %}bg-amber-400{% endif %}"></span>
           Browser Worker: {{ bw_status }}
         </span>
-        <button type="button" id="theme-toggle" aria-label="Switch to light theme" aria-pressed="false"
+        <button type="button" id="theme-toggle" aria-label="Switch to light theme"
           class="px-2.5 py-1 rounded-full border border-line bg-card text-slate-300 hover:text-white">
           <span aria-hidden="true">◐</span> <span id="theme-toggle-label">Dark</span>
         </button>
@@ -64,7 +64,6 @@
         document.documentElement.setAttribute('data-theme', theme);
         var next = theme === 'light' ? 'dark' : 'light';
         btn.setAttribute('aria-label', 'Switch to ' + next + ' theme');
-        btn.setAttribute('aria-pressed', theme === 'light' ? 'true' : 'false');
         var label = document.getElementById('theme-toggle-label');
         if (label) label.textContent = theme === 'light' ? 'Light' : 'Dark';
       }

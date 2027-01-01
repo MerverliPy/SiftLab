@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -185,7 +184,6 @@ def test_lab_page_inputs_have_aria_labels(tmp_path: Path):
     _login(client)
 
     # Create a job so Lab has a snapshot to show
-    from app.store import SqliteJobStore
     store = SqliteJobStore(cfg.db_path)
     store.create_job("https://example.com/test", mode="auto")
 

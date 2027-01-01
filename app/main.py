@@ -1061,14 +1061,14 @@ def create_app(settings: Settings | None = None, start_background: bool = True) 
             return RedirectResponse("/login", status_code=303)
         job = await asyncio.to_thread(store.get_job, job_id)
         if not job:
-            bw_missing = await browser_client.health()
+            bw_health = await browser_client.health()
             return templates.TemplateResponse(
                 request,
                 "job_missing.html",
                 {
                     "active_nav": "jobs",
                     "version": __version__,
-                    "bw_status": bw_missing.get("status", "unavailable"),
+                    "bw_status": bw_health.get("status", "unavailable"),
                     "job_id": job_id,
                     "retention_days": cfg.artifact_retention_days,
                 },

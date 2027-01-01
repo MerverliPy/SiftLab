@@ -178,6 +178,10 @@ def test_header_has_theme_toggle_with_accessible_name(tmp_path: Path):
         "Theme toggle must have an accessible name mentioning the theme"
     )
     assert "type=" in tag, "Toggle button must declare its type"
+    assert "aria-pressed" not in tag, (
+        "A pressed state would contradict the action-oriented label "
+        "('Switch to light theme' while light is active)"
+    )
 
 
 def test_theme_toggle_updates_accessible_label(tmp_path: Path):

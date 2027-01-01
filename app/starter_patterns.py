@@ -115,8 +115,8 @@ STARTER_PATTERNS: tuple[dict[str, Any], ...] = (
         "Table rows",
         "Every body row of a data table as a record of its cells.",
         [
-            _field("product", "td:nth-of-type(1)"),
-            _field("price", "td:nth-of-type(2)"),
+            _field("cell_1", "td:nth-of-type(1)"),
+            _field("cell_2", "td:nth-of-type(2)"),
         ],
         item_selector="tbody tr",
         item_selector_type="css",
